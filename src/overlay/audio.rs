@@ -72,6 +72,28 @@ impl MicMeter {
                     None,
                 )
             }
+            SampleFormat::I32 => {
+                let level = level.clone();
+                let buf = buffer.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i32], _| {
+                        publish(&level, &buf, channels, data.iter().map(|s| *s as f32 / i32::MAX as f32))
+                    },
+                    on_err,
+                    None,
+                )
+            }
+            SampleFormat::F64 => {
+                let level = level.clone();
+                let buf = buffer.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[f64], _| publish(&level, &buf, channels, data.iter().map(|s| *s as f32)),
+                    on_err,
+                    None,
+                )
+            }
             _ => return None,
         }
         .ok()?;
