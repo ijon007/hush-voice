@@ -436,7 +436,7 @@ pub(crate) fn open(target: &std::path::Path) {
 /// Play a WAV buffer without blocking (paplay / pw-play / aplay).
 pub(crate) fn play_wav(name: &str, buf: &'static [u8]) {
     let path = std::env::temp_dir().join(format!("hush-{name}.wav"));
-    if !path.is_file() {
+    if !path.is_file() || std::fs::read(&path).map_or(true, |old| old != buf) {
         let _ = std::fs::write(&path, buf);
     }
     std::thread::spawn(move || {

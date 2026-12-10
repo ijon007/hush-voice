@@ -1,5 +1,6 @@
-//! Soft start/stop cues: two short sine notes, synthesized once into WAV
-//! buffers and played asynchronously so they never block the UI.
+//! Start/stop cues as WAV buffers, played asynchronously so they never block
+//! the UI. Start is the embedded "rounded tock" sample; stop is two short sine
+//! notes, synthesized once.
 
 use std::sync::OnceLock;
 
@@ -45,11 +46,9 @@ fn wav(notes: &[(f32, f32)]) -> Vec<u8> {
 }
 
 fn buffer(cue: Cue) -> &'static [u8] {
-    static START: OnceLock<Vec<u8>> = OnceLock::new();
     static STOP: OnceLock<Vec<u8>> = OnceLock::new();
     match cue {
-        // Rising fifth on start, falling on stop.
-        Cue::Start => START.get_or_init(|| wav(&[(660., 0.06), (990., 0.09)])),
+        Cue::Start => include_bytes!("../assets/sounds/pill-open.wav"),
         Cue::Stop => STOP.get_or_init(|| wav(&[(990., 0.06), (660., 0.09)])),
     }
 }
