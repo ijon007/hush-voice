@@ -29,6 +29,9 @@ sudo apt install build-essential cmake clang pkg-config libx11-dev libxtst-dev \
   libxkbcommon-x11-dev libxcb1-dev libgtk-3-dev libayatana-appindicator3-dev \
   libasound2-dev libssl-dev
 ```
+GPU (Vulkan) whisper builds also need `libvulkan-dev glslc`; without them build
+CPU-only with `cargo build --no-default-features` (what `scripts/release-linux.sh` does).
+
 Optional runtime tools: `xdotool` (paste/activate fallback), `wtype` (Wayland paste), `paplay`/`pw-play`.
 
 ### Release builds

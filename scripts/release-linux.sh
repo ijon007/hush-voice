@@ -27,10 +27,13 @@ GGML_ENV="GGML_NATIVE=OFF GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON GGML
 GGML_AVX_VNNI=OFF GGML_AVX512=OFF GGML_AVX512_VBMI=OFF GGML_AVX512_VNNI=OFF GGML_AVX512_BF16=OFF \
 GGML_AMX_TILE=OFF GGML_AMX_INT8=OFF GGML_AMX_BF16=OFF"
 export $GGML_ENV
+# CPU-only on Linux for now (the Vulkan backend is untested there and needs
+# libvulkan-dev + glslc). Override with LINUX_FEATURES="" to build with GPU.
+LINUX_FEATURES="${LINUX_FEATURES---no-default-features}"
 host_glibc="$(ldd --version | awk 'NR==1' | grep -oE '[0-9]+\.[0-9]+$')"
 if [ "$(printf '%s\n%s\n' "$host_glibc" "$MAX_GLIBC" | sort -V | awk "END{print}")" = "$MAX_GLIBC" ]; then
   cargo clean --release -p whisper-rs-sys --manifest-path "$ROOT/Cargo.toml" --target-dir "$ROOT/target"
-  cargo build --release --manifest-path "$ROOT/Cargo.toml" --target-dir "$ROOT/target"
+  cargo build --release $LINUX_FEATURES --manifest-path "$ROOT/Cargo.toml" --target-dir "$ROOT/target"
   BIN="$ROOT/target/release/hush-voice"
 else
   echo "host glibc $host_glibc > $MAX_GLIBC: building in $NOBLE_ROOT"
@@ -42,7 +45,7 @@ else
     export CMAKE_C_FLAGS='$CMAKE_C_FLAGS' CMAKE_CXX_FLAGS='$CMAKE_CXX_FLAGS' \
     CMAKE_C_FLAGS_RELEASE='$CMAKE_C_FLAGS' CMAKE_CXX_FLAGS_RELEASE='$CMAKE_CXX_FLAGS' $GGML_ENV && \
     cargo clean --release -p whisper-rs-sys --target-dir /src/target-noble && \
-    cargo build --release --target-dir /src/target-noble"
+    cargo build --release $LINUX_FEATURES --target-dir /src/target-noble"
   BIN="$ROOT/target-noble/release/hush-voice"
 fi
 

@@ -40,6 +40,9 @@ Requirements (Windows 10/11, x64):
 - [LLVM](https://llvm.org/) (`winget install LLVM.LLVM`) for whisper-rs bindings;
   set `LIBCLANG_PATH=C:\Program Files\LLVM\bin`
 - [CMake](https://cmake.org/) (`winget install Kitware.CMake`)
+- [Vulkan SDK](https://vulkan.lunarg.com/) (`winget install KhronosGroup.VulkanSDK`) for the
+  GPU backend; it sets `VULKAN_SDK`. Without it, build CPU-only with
+  `cargo build --no-default-features`.
 
 whisper.cpp is compiled by `whisper-rs-sys`, which needs the MSVC environment.
 Build from an **x64 Native Tools** prompt, or wrap the command with `vcvars64.bat`:
@@ -57,6 +60,9 @@ Debug helpers (no window):
 hush-voice.exe --download fast                        # fetch a model
 hush-voice.exe --transcribe clip.wav balanced en      # transcribe a WAV file
 ```
+
+Env toggles for comparing: `HUSH_CPU=1` (force CPU), `HUSH_FULL_CTX=1` (full
+30 s encoder window on CPU), `HUSH_BEAM=5` (beam search instead of greedy).
 
 App data lives in `%APPDATA%\hush-voice` (settings, history, models, logs).
 

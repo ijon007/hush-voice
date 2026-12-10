@@ -9,7 +9,7 @@
 
   Steps: (bump) -> cargo build --release (MSVC env) -> Inno Setup installer
   -> commit + tag vX.Y.Z -> push -> gh release create with the installer.
-  Needs: Visual Studio 2022 C++ tools, LLVM, CMake, Inno Setup 6, gh (logged in).
+  Needs: Visual Studio 2022 C++ tools, LLVM, CMake, Vulkan SDK, Inno Setup 6, gh (logged in).
 #>
 param(
     [string]$Version,
@@ -31,6 +31,8 @@ $iscc = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $env:VULKAN_SDK) { $env:VULKAN_SDK = [Environment]::GetEnvironmentVariable('VULKAN_SDK', 'Machine') }
+if (-not $env:VULKAN_SDK -or -not (Test-Path $env:VULKAN_SDK)) { Fail "Vulkan SDK not found (winget install KhronosGroup.VulkanSDK)" }
 if (-not $iscc) { Fail "Inno Setup 6 not found (winget install JRSoftware.InnoSetup)" }
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Fail "gh not found (winget install GitHub.cli)" }
 gh auth status *> $null
