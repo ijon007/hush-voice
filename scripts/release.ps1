@@ -60,10 +60,12 @@ if ($bump) {
 # --- build -------------------------------------------------------------------
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 $env:PATH = "C:\Program Files\CMake\bin;C:\Program Files\LLVM\bin;$env:PATH"
+# Short target dir: the Vulkan shader sub-build exceeds MAX_PATH under the repo folder.
+$env:CARGO_TARGET_DIR = 'C:\ht'
 cmd /c "`"$vcvars`" >nul && cargo build --release"
 if ($LASTEXITCODE -ne 0) { Fail "cargo build --release failed" }
 
-& $iscc "/DAppVersion=$Version" installer\hush.iss
+& $iscc "/DAppVersion=$Version" "/DExeDir=$env:CARGO_TARGET_DIR\release" installer\hush.iss
 if ($LASTEXITCODE -ne 0) { Fail "installer build failed" }
 $setup = Join-Path $root "installer\Output\Hush-Setup-$Version.exe"
 if (-not (Test-Path $setup)) { Fail "installer not found at $setup" }

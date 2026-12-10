@@ -52,6 +52,8 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 .\target\debug\hush-voice.exe
 ```
 
+The Vulkan shader sub-build creates very deep paths: if the build fails with FileTracker/MAX_PATH errors, build into a short dir (`$env:CARGO_TARGET_DIR='C:\ht'`; scripts\release.ps1 does this).
+
 Run the tests with `cargo test` (same environment).
 
 Debug helpers (no window):
