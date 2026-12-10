@@ -1,13 +1,45 @@
 //! System tray icon (dark tile) with Open Hush / Quit, and hiding the main
 //! window to the tray. The hotkey keeps working while the window is hidden.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 
 use gpui::{App, Timer, Window};
 
 /// Main window HWND (0 until the first render).
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// True while the user has hidden the main window to the tray. Only an
+/// explicit show (tray click / "Open Hush") clears it.
+static HIDDEN_TO_TRAY: AtomicBool = AtomicBool::new(false);
+
+/// GPUI's window procedure, which our subclass forwards to.
+#[cfg(windows)]
+static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+/// Wraps GPUI's window procedure for the main window. After sleep / monitor
+/// power-off, Windows sends WM_DISPLAYCHANGE and GPUI 0.2.2 answers a
+/// "monitor disconnected" with ShowWindow(SW_SHOWNORMAL), which pops a window
+/// hidden to the tray back open. While the window is hidden to the tray we
+/// strip SWP_SHOWWINDOW from every position change, so nothing but show_main()
+/// can make it visible again.
+#[cfg(windows)]
+unsafe extern "system" fn main_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, SWP_SHOWWINDOW, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDPROC,
+    };
+    if msg == WM_WINDOWPOSCHANGING && HIDDEN_TO_TRAY.load(Ordering::Relaxed) && lparam.0 != 0 {
+        let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+        pos.flags &= !SWP_SHOWWINDOW;
+    }
+    let prev: WNDPROC = unsafe { std::mem::transmute(PREV_WNDPROC.load(Ordering::Relaxed)) };
+    unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+}
 
 /// Remember the main window so the tray can show/hide it.
 #[cfg(windows)]
@@ -16,9 +48,14 @@ pub(crate) fn register_main(window: &Window) {
     if let Ok(handle) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(win32) = handle.as_raw()
     {
-        MAIN_HWND.store(win32.hwnd.get(), Ordering::Relaxed);
+        let raw = win32.hwnd.get();
+        if MAIN_HWND.swap(raw, Ordering::Relaxed) != raw {
+            use windows::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, SetWindowLongPtrW};
+            let h = windows::Win32::Foundation::HWND(raw as *mut _);
+            let prev = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, main_wndproc as *const () as usize as isize) };
+            PREV_WNDPROC.store(prev, Ordering::Relaxed);
+        }
     }
-
 }
 
 /// GPUI 0.2.2's X11 window panics in window_handle() ("not implemented"), so
@@ -34,6 +71,7 @@ fn hwnd() -> Option<windows::Win32::Foundation::HWND> {
 
 /// Hide the main window (it stays alive; the tray brings it back).
 pub(crate) fn hide_main() {
+    HIDDEN_TO_TRAY.store(true, Ordering::Relaxed);
     #[cfg(windows)]
     if let Some(h) = hwnd() {
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
@@ -56,6 +94,7 @@ pub(crate) fn hide_main() {
 
 /// Show, restore and focus the main window.
 pub(crate) fn show_main() {
+    HIDDEN_TO_TRAY.store(false, Ordering::Relaxed);
     #[cfg(windows)]
     if let Some(h) = hwnd() {
         use windows::Win32::UI::WindowsAndMessaging::{
