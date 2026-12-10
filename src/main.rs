@@ -177,6 +177,7 @@ fn cli_transcribe(wav: &str, model: Option<&str>, lang: Option<String>) -> i32 {
     match pipeline::run(&path, &mono, spec.sample_rate, &settings) {
         Ok(Some(out)) => {
             println!("model: {}", path.display());
+            println!("backend: {}", if out.gpu { "GPU (Vulkan)" } else { "CPU" });
             println!("audio: {:.2}s", out.seconds);
             println!("load: {} ms, inference: {} ms, total: {} ms", out.load_ms, out.infer_ms, t0.elapsed().as_millis());
             println!("raw: {}", out.raw);

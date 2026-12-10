@@ -114,9 +114,19 @@ fn path() -> Option<std::path::PathBuf> {
     Some(app_dir()?.join("settings"))
 }
 
+/// Model for a fresh install: Best (large-v3-turbo) when whisper can use a
+/// GPU, where it is both more accurate and about as fast as Balanced on CPU.
+fn default_model() -> &'static str {
+    if crate::engine::gpu_available() { "best" } else { "balanced" }
+}
+
 fn load() -> Prefs {
     let mut p = Prefs::default();
     let raw = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    // Only probe the GPU when no model was ever saved (first run).
+    if !raw.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "model" && !v.trim().is_empty())) {
+        p.model = default_model().into();
+    }
     for line in raw.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         let value = value.trim();

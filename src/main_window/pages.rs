@@ -95,7 +95,7 @@ impl MainWindow {
                             div()
                                 .text_size(px(13.))
                                 .text_color(t.text_muted)
-                                .child("Hush turns speech into text right on this PC. Balanced is a good first pick."),
+                                .child("Hush turns speech into text right on this PC. Best is the pick with a graphics card, Balanced without one."),
                         ),
                 )
                 .child(

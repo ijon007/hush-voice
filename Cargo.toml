@@ -3,6 +3,13 @@ name = "hush-voice"
 version = "0.1.5"
 edition = "2024"
 
+[features]
+# Vulkan GPU backend for whisper.cpp (needs the Vulkan SDK to build: VULKAN_SDK
+# on Windows, libvulkan-dev + glslc on Linux). Falls back to CPU at runtime when
+# no GPU is found. `cargo build --no-default-features` builds CPU-only.
+default = ["gpu"]
+gpu = ["whisper-rs/vulkan"]
+
 [dependencies]
 cpal = "0.15"
 hound = "3"

@@ -33,7 +33,7 @@ pub(crate) const MODELS: [ModelInfo; 3] = [
     ModelInfo {
         id: "balanced",
         name: "Balanced",
-        detail: "Small \u{00b7} multilingual \u{00b7} recommended",
+        detail: "Small \u{00b7} multilingual \u{00b7} best without a GPU",
         file: "ggml-small-q5_1.bin",
         size_mb: 181,
         english_only: false,
@@ -41,7 +41,7 @@ pub(crate) const MODELS: [ModelInfo; 3] = [
     ModelInfo {
         id: "best",
         name: "Best",
-        detail: "Large v3 Turbo \u{00b7} most accurate, slower",
+        detail: "Large v3 Turbo \u{00b7} most accurate \u{00b7} fast on a GPU",
         file: "ggml-large-v3-turbo-q5_0.bin",
         size_mb: 547,
         english_only: false,
@@ -173,25 +173,59 @@ pub(crate) fn delete_model(m: &ModelInfo) {
 /// Language codes the settings offer ("auto" = detect).
 pub(crate) const LANGS: &[&str] = &["auto", "en", "es", "fr", "de", "it", "pt", "nl"];
 
-/// Loaded model, kept warm between dictations.
-static CONTEXT: Mutex<Option<(PathBuf, Arc<WhisperContext>)>> = Mutex::new(None);
+/// Whether whisper can run on a GPU (Vulkan) on this PC. Probed once.
+/// `HUSH_CPU=1` forces the CPU path (debugging, benchmarks).
+pub(crate) fn gpu_available() -> bool {
+    static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GPU.get_or_init(|| {
+        if std::env::var_os("HUSH_CPU").is_some() {
+            return false;
+        }
+        #[cfg(feature = "gpu")]
+        {
+            let devices = whisper_rs::vulkan::list_devices();
+            for d in &devices {
+                eprintln!("hush: GPU {}: {} ({} MB)", d.id, d.name, d.vram.total / 1_048_576);
+            }
+            !devices.is_empty()
+        }
+        #[cfg(not(feature = "gpu"))]
+        false
+    })
+}
 
-fn context(path: &Path) -> Result<Arc<WhisperContext>, String> {
+/// Loaded model, kept warm between dictations. The bool is "on GPU".
+static CONTEXT: Mutex<Option<(PathBuf, Arc<WhisperContext>, bool)>> = Mutex::new(None);
+
+fn load(path: &str, gpu: bool) -> Result<WhisperContext, String> {
+    let mut params = WhisperContextParameters::default();
+    params.use_gpu(gpu);
+    WhisperContext::new_with_params(path, params).map_err(|e| format!("load model: {e}"))
+}
+
+fn context(path: &Path) -> Result<(Arc<WhisperContext>, bool), String> {
     let mut slot = CONTEXT.lock().unwrap();
-    if let Some((p, ctx)) = slot.as_ref()
+    if let Some((p, ctx, gpu)) = slot.as_ref()
         && p == path
     {
-        return Ok(ctx.clone());
+        return Ok((ctx.clone(), *gpu));
     }
     whisper_rs::install_logging_hooks();
-    let ctx = WhisperContext::new_with_params(
-        path.to_str().ok_or("bad model path")?,
-        WhisperContextParameters::default(),
-    )
-    .map_err(|e| format!("load model: {e}"))?;
+    let file = path.to_str().ok_or("bad model path")?;
+    // GPU first; any failure there (driver, VRAM) falls back to the CPU.
+    let (ctx, gpu) = match gpu_available() {
+        true => match load(file, true) {
+            Ok(ctx) => (ctx, true),
+            Err(e) => {
+                eprintln!("hush: GPU load failed ({e}), using CPU");
+                (load(file, false)?, false)
+            }
+        },
+        false => (load(file, false)?, false),
+    };
     let ctx = Arc::new(ctx);
-    *slot = Some((path.to_path_buf(), ctx.clone()));
-    Ok(ctx)
+    *slot = Some((path.to_path_buf(), ctx.clone(), gpu));
+    Ok((ctx, gpu))
 }
 
 /// Decoder state from the last dictation, reused by the next one.
@@ -205,7 +239,7 @@ fn unload_if(path: &Path) {
         }
     }
     let mut slot = CONTEXT.lock().unwrap();
-    if slot.as_ref().is_some_and(|(p, _)| p == path) {
+    if slot.as_ref().is_some_and(|(p, _, _)| p == path) {
         *slot = None;
     }
 }
@@ -223,6 +257,7 @@ pub(crate) struct Transcript {
     pub text: String,
     pub load_ms: u128,
     pub infer_ms: u128,
+    pub gpu: bool,
 }
 
 /// Transcribe 16 kHz mono samples. `language` is "auto" or an ISO code;
@@ -234,7 +269,7 @@ pub(crate) fn transcribe(
     prompt: &str,
 ) -> Result<Transcript, String> {
     let t0 = Instant::now();
-    let ctx = context(path)?;
+    let (ctx, gpu) = context(path)?;
     let load_ms = t0.elapsed().as_millis();
     let t1 = Instant::now();
     // Reuse the warm state: it keeps the last clip's encoder size, which
@@ -249,23 +284,35 @@ pub(crate) fn transcribe(
     let cores = if cfg!(target_os = "linux") { cores.saturating_sub(1).max(1) } else { cores };
     let threads = cores.min(8) as i32;
     let lang = if is_english_only(path) { "en" } else { language };
-    // Whisper always encodes a 30 s window; dictation clips are short, so
-    // shrink the encoder context to the clip (50 frames/s plus headroom).
-    // Big speedup on CPU. HUSH_FULL_CTX=1 turns it off for comparison.
-    let audio_ctx = if std::env::var_os("HUSH_FULL_CTX").is_none() {
+    // Whisper is trained on 30 s windows. Shrinking the encoder context to
+    // the clip is a big CPU speedup but costs accuracy (worst on turbo), so
+    // only the CPU path does it; a GPU encodes the full window in tens of ms.
+    // HUSH_FULL_CTX=1 forces the full window on CPU too.
+    let audio_ctx = if !gpu && std::env::var_os("HUSH_FULL_CTX").is_none() {
         let secs = samples.len() as f32 / 16_000.0;
         let frames = ((secs * 50.0) as i32 + 128 + 63) / 64 * 64;
         (frames < 1500).then_some(frames)
     } else {
         None
     };
+    // Beam search: a bit more accurate, costs decoder time. Off by default
+    // (speed first); HUSH_BEAM=<n> turns it on for comparison.
+    let beam = std::env::var("HUSH_BEAM").ok().and_then(|v| v.parse::<i32>().ok()).filter(|n| *n > 1);
     let base = |lang: &'static str| {
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let strategy = match beam {
+            Some(beam_size) => SamplingStrategy::BeamSearch { beam_size, patience: -1.0 },
+            None => SamplingStrategy::Greedy { best_of: 1 },
+        };
+        let mut params = FullParams::new(strategy);
         params.set_n_threads(threads);
         params.set_translate(false);
         params.set_no_timestamps(true);
         params.set_single_segment(true);
         params.set_suppress_blank(true);
+        // No "(music)" / "[BLANK_AUDIO]"-style tokens, and never carry the
+        // previous dictation's text into this one (warm state is reused).
+        params.set_suppress_nst(true);
+        params.set_no_context(true);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -300,5 +347,5 @@ pub(crate) fn transcribe(
         }
     }
     *slot = Some((path.to_path_buf(), state));
-    Ok(Transcript { text: text.trim().to_string(), load_ms, infer_ms: t1.elapsed().as_millis() })
+    Ok(Transcript { text: text.trim().to_string(), load_ms, infer_ms: t1.elapsed().as_millis(), gpu })
 }
