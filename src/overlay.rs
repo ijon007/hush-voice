@@ -254,7 +254,7 @@ const CARD_W: f32 = 196.;
 const CARD_H: f32 = 34.;
 const CARD_RADIUS: f32 = 12.;
 const CARD_EXPAND_MS: f32 = 280.;
-const CARD_ICON: f32 = 12.;
+const CARD_ICON: f32 = 14.;
 const CARD_GAP: f32 = 7.;
 /// How long a card stays readable before the pill fades out.
 const CANCELED_HOLD_MS: u64 = 1400;
@@ -277,7 +277,7 @@ impl Alert {
     }
 
     fn icon(self) -> &'static str {
-        if self.error { "icons/alert.svg" } else { "icons/x.svg" }
+        if self.error { "icons/alert.svg" } else { "icons/x-bold.svg" }
     }
 }
 
@@ -552,7 +552,7 @@ impl Render for RecordingPill {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(cream)
                                     .whitespace_nowrap()
                                     .child(alert.text),
@@ -769,6 +769,10 @@ pub(crate) fn cancel_active(cx: &mut App) -> bool {
     let windows: Vec<_> = recording.into_iter().chain(jobs).collect();
     if windows.is_empty() {
         return false;
+    }
+    // Same cue as ending a recording, if sound cues are on.
+    if prefs(cx).sound_cues {
+        play(Cue::Stop);
     }
     crate::crashlog::debug(&format!("pill: canceled ({} window(s))", windows.len()));
     for handle in windows {
