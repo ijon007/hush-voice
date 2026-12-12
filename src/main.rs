@@ -5,6 +5,7 @@ mod crashlog;
 mod assets;
 mod chord;
 mod hotkey;
+mod launch;
 mod main_window;
 mod models;
 mod engine;
@@ -14,6 +15,7 @@ mod paste;
 mod overlay;
 mod pipeline;
 mod prefs;
+mod single_instance;
 mod sounds;
 mod text_field;
 mod theme;
@@ -21,8 +23,11 @@ mod tray;
 mod update;
 mod widgets;
 
+use std::time::Duration;
+
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Application, Bounds, Global, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions,
+    prelude::*, px, size,
 };
 
 use hotkey::register_hotkey;
@@ -47,46 +52,110 @@ fn main() {
     if args.len() >= 3 && args[1] == "--download" {
         std::process::exit(cli_download(&args[2]));
     }
-    Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
+    let launch = launch::LaunchArgs::from_env();
+    // A second copy would fight the first for the hotkey and tray icon. Hand over
+    // to the running one (it shows its window, unless this is a login or
+    // --minimized launch) and exit.
+    if !single_instance::claim(!(launch.autostart || launch.minimized)) {
+        return;
+    }
+    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         cx.text_system()
             .add_fonts(assets::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
             .expect("embedded fonts load");
         theme::init(cx);
         prefs::init(cx);
+        // Installs from before --autostart existed: upgrade the startup command in place.
+        prefs::autostart::refresh_command();
+        let hidden = launch.start_hidden(prefs::prefs(cx).start_minimized);
         let keep = prefs::prefs(cx).keep_history;
         history::init(cx, keep);
         register_hotkey(cx);
         update::init(cx);
         tray::init(cx);
 
-        let (w, h) = window_size(cx);
-        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Hush".into()),
-                    appears_transparent: true,
-                    ..Default::default()
-                }),
-                is_resizable: false,
-                is_minimizable: true,
-                // Linux: draw our own titlebar instead of the WM's (Windows
-                // keeps GPUI's default, which hides the native caption).
-                window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Client),
-                window_min_size: Some(size(px(MIN_W.min(w)), px(MIN_H.min(h)))),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| MainWindow::new(window, cx)),
-        )
-        .unwrap();
+        // Hotkey, tray and update checks are live before the (slowest) window.
+        open_main(cx, hidden);
 
         if PERSIST_OVERLAY {
             show_overlay(cx);
         }
 
-        cx.activate(true);
+        if !hidden {
+            cx.activate(true);
+        }
     });
+}
+
+/// The main window's handle, so the tray can bring it back.
+struct MainHandle(WindowHandle<MainWindow>);
+
+impl Global for MainHandle {}
+
+/// Create the main window. `hidden` creates it without ever presenting it (no
+/// flash, no focus steal); `show_main_window` presents it on first use.
+pub(crate) fn open_main(cx: &mut App, hidden: bool) {
+    let (w, h) = window_size(cx);
+    let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+    if hidden {
+        tray::start_hidden();
+    }
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Hush".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            show: !hidden,
+            focus: !hidden,
+            is_resizable: false,
+            is_minimizable: true,
+            // Linux: draw our own titlebar instead of the WM's (Windows
+            // keeps GPUI's default, which hides the native caption).
+            window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Client),
+            window_min_size: Some(size(px(MIN_W.min(w)), px(MIN_H.min(h)))),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| MainWindow::new(window, cx)),
+    );
+    match opened {
+        Ok(handle) => {
+            cx.set_global(MainHandle(handle));
+            // X11 ignores `show: false`; hide it as soon as it is mapped.
+            #[cfg(target_os = "linux")]
+            if hidden {
+                tray::hide_main_soon(cx);
+            }
+        }
+        Err(e) => eprintln!("could not open the main window: {e}"),
+    }
+}
+
+/// Bring the main window to the front: first presentation of a window created
+/// hidden at launch, restore from the tray, or re-create it if it is gone.
+pub(crate) fn show_main_window(cx: &mut App) {
+    let existing = cx.try_global::<MainHandle>().map(|h| h.0);
+    if let Some(handle) = existing {
+        if tray::take_never_shown() {
+            tray::clear_hidden();
+            if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                // activate_window applies the saved bounds and shows it; make sure.
+                cx.spawn(async move |_| {
+                    gpui::Timer::after(Duration::from_millis(400)).await;
+                    tray::ensure_visible();
+                })
+                .detach();
+                return;
+            }
+        } else if handle.update(cx, |_, _, _| ()).is_ok() {
+            tray::show_main();
+            return;
+        }
+    }
+    open_main(cx, false);
+    cx.activate(true);
 }
 
 /// Designed size of the main window (logical px).
