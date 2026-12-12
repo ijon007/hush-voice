@@ -97,7 +97,7 @@ pub(crate) struct Prefs {
     /// Selected model id.
     pub model: String,
     pub style: Style,
-    /// Path of a user-picked .bin model (model id "custom").
+    /// Path of a user-picked model file, GGUF or whisper.cpp .bin (model id "custom").
     pub custom_model: Option<String>,
     /// "auto" or an ISO code; ignored by English-only models.
     pub language: String,
@@ -120,7 +120,7 @@ impl Default for Prefs {
             sound_cues: true,
             overlay_position: OverlayPosition::default(),
             mic: None,
-            model: "balanced".into(),
+            model: crate::engine::DEFAULT_CPU.into(),
             style: Style::Formal,
             custom_model: None,
             // Auto-detect costs an extra encoder pass (2-4x slower on CPU).
@@ -166,20 +166,31 @@ fn path() -> Option<std::path::PathBuf> {
     Some(app_dir()?.join("settings"))
 }
 
-/// Model for a fresh install: Best (large-v3-turbo) when whisper can use a
-/// GPU, where it is both more accurate and about as fast as Balanced on CPU.
+/// Model for a fresh install: Parakeet Ultra when a GPU is there, the
+/// lightest strong model (Cohere Transcribe 2 Nano) on CPU only.
 fn default_model() -> &'static str {
-    if crate::engine::gpu_available() { "best" } else { "balanced" }
+    if crate::engine::gpu_available() { crate::engine::DEFAULT_GPU } else { crate::engine::DEFAULT_CPU }
 }
 
 fn load() -> Prefs {
     let raw = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    parse(&raw, default_model)
+    parse_with(&raw, default_model, crate::engine::legacy_file_path)
 }
 
-/// Parse a settings file. `first_run_model` is only called when no model was
-/// ever saved (it probes the GPU).
-fn parse(raw: &str, first_run_model: impl FnOnce() -> &'static str) -> Prefs {
+/// Parse a settings file without looking at the models folder (tests).
+#[cfg(test)]
+fn parse(raw: &str, first_run_model: impl Fn() -> &'static str) -> Prefs {
+    parse_with(raw, first_run_model, |_| None)
+}
+
+/// Parse a settings file. `first_run_model` is only called when no usable model
+/// was saved (it probes the GPU). `legacy_file` finds an older whisper.cpp
+/// file on disk, so a model id from the old 3-tier picker keeps working.
+fn parse_with(
+    raw: &str,
+    first_run_model: impl Fn() -> &'static str,
+    legacy_file: impl Fn(&str) -> Option<String>,
+) -> Prefs {
     let mut p = Prefs::default();
     // Only probe the GPU when no model was ever saved (first run).
     if !raw.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "model" && !v.trim().is_empty())) {
@@ -225,10 +236,36 @@ fn parse(raw: &str, first_run_model: impl FnOnce() -> &'static str) -> Prefs {
             _ => {}
         }
     }
-    if !matches!(p.model.as_str(), "fast" | "balanced" | "best" | "custom") {
-        p.model = "balanced".into();
-    }
+    migrate_model(&mut p, first_run_model, legacy_file);
     p
+}
+
+/// Map a saved model id onto the current catalog: old 3-tier ids ("fast",
+/// "balanced", "best") and anything unknown land on a valid model.
+fn migrate_model(
+    p: &mut Prefs,
+    first_run_model: impl Fn() -> &'static str,
+    legacy_file: impl Fn(&str) -> Option<String>,
+) {
+    use crate::engine::{CUSTOM_ID, DEFAULT_CPU, Legacy, legacy_model, model_info};
+    if p.model == CUSTOM_ID || model_info(&p.model).is_some() {
+        return;
+    }
+    p.model = match legacy_model(&p.model) {
+        Legacy::Catalog(id) => id.to_string(),
+        // No catalog twin: keep dictating with the old file, as a custom model.
+        Legacy::File(file) => match (p.custom_model.is_none(), legacy_file(file)) {
+            (true, Some(path)) => {
+                p.custom_model = Some(path);
+                CUSTOM_ID.to_string()
+            }
+            _ => first_run_model().to_string(),
+        },
+        Legacy::Unknown => first_run_model().to_string(),
+    };
+    if p.model != CUSTOM_ID && model_info(&p.model).is_none() {
+        p.model = DEFAULT_CPU.to_string();
+    }
 }
 
 /// Read-only load for headless tools (no GPUI app).
@@ -450,7 +487,56 @@ mod tests {
 
     #[test]
     fn first_run_model_only_probed_when_none_saved() {
-        assert_eq!(parse("", || "best").model, "best");
-        assert_eq!(parse("model=fast\n", || panic!("must not probe the GPU")).model, "fast");
+        assert_eq!(parse("", || "parakeet-ultra").model, "parakeet-ultra");
+        assert_eq!(parse("", || "cohere-nano").model, "cohere-nano");
+        assert_eq!(parse("model=qwen3-asr\n", || panic!("must not probe the GPU")).model, "qwen3-asr");
+    }
+
+    #[test]
+    fn every_catalog_model_round_trips() {
+        for m in crate::engine::MODELS {
+            let mut p = Prefs::default();
+            p.model = m.id.to_string();
+            assert_eq!(parse(&serialize(&p), || panic!("no probe")).model, m.id);
+        }
+    }
+
+    #[test]
+    fn old_best_becomes_whisper_turbo() {
+        let p = parse("model=best\nlanguage=en\n", || panic!("no probe"));
+        assert_eq!(p.model, "whisper-turbo");
+        assert_eq!(p.custom_model, None);
+    }
+
+    #[test]
+    fn old_fast_and_balanced_keep_their_file_as_a_custom_model() {
+        let on_disk = |f: &str| Some(format!("C:/models/{f}"));
+        let p = parse_with("model=fast\n", || panic!("no probe"), on_disk);
+        assert_eq!(p.model, "custom");
+        assert_eq!(p.custom_model.as_deref(), Some("C:/models/ggml-base.en-q5_1.bin"));
+        let p = parse_with("model=balanced\n", || panic!("no probe"), on_disk);
+        assert_eq!(p.model, "custom");
+        assert_eq!(p.custom_model.as_deref(), Some("C:/models/ggml-small-q5_1.bin"));
+    }
+
+    #[test]
+    fn old_ids_without_their_file_fall_back_to_the_default() {
+        assert_eq!(parse("model=fast\n", || "parakeet-ultra").model, "parakeet-ultra");
+        assert_eq!(parse("model=balanced\n", || "cohere-nano").model, "cohere-nano");
+        // An existing custom file is never replaced by the old tier's file.
+        let p = parse_with("model=balanced\ncustom_model=D:/mine.gguf\n", || "cohere-nano", |f| Some(f.into()));
+        assert_eq!(p.model, "cohere-nano");
+        assert_eq!(p.custom_model.as_deref(), Some("D:/mine.gguf"));
+    }
+
+    #[test]
+    fn unknown_or_junk_model_ids_land_on_a_catalog_model() {
+        for junk in ["accurate", "medium", "ggml-tiny", "BEST", "custom2"] {
+            let p = parse(&format!("model={junk}\n"), || "cohere-nano");
+            assert!(p.model == "custom" || crate::engine::model_info(&p.model).is_some(), "{junk} -> {}", p.model);
+        }
+        // Even a broken first-run value can't leave an invalid id behind.
+        assert_eq!(parse("model=nope\n", || "balanced").model, "cohere-nano");
+        assert_eq!(parse("model=custom\ncustom_model=D:/x.gguf\n", || panic!("no probe")).model, "custom");
     }
 }
