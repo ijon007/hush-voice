@@ -168,7 +168,7 @@ pub(crate) fn show_main_window(cx: &mut App) {
     cx.activate(true);
 }
 
-/// Load the selected Whisper model in the background shortly after launch, so the
+/// Load the selected speech model in the background shortly after launch, so the
 /// first dictation of the session doesn't pay the model load. `delay` keeps it
 /// off the login rush; no-op when no model is downloaded yet.
 fn prewarm_model(cx: &App, delay: Duration) {

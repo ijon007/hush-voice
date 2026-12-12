@@ -1,4 +1,7 @@
-//! Speech-to-text: whisper.cpp models (download, storage) and inference.
+//! Speech-to-text: the model catalog (download, storage) and inference.
+//! Inference runs on transcribe.cpp, one ggml engine that reads the model
+//! family from the file (Whisper, Parakeet, Cohere Transcribe, Qwen3-ASR...),
+//! so a new model is just a catalog entry.
 //! Everything here is blocking; callers run it off the UI thread.
 
 use std::io::{Read, Write};
@@ -7,76 +10,225 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+use transcribe_cpp::{
+    Backend, DeviceType, Error as TcError, Feature, Model, ModelOptions, RunExtension, RunOptions, Session,
+    SessionOptions, TimestampKind, WhisperRunOptions,
+};
 
 use crate::theme::app_dir;
 
-#[derive(Clone, Copy)]
+/// Where a model sits on the speed / accuracy ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Tier {
+    VeryLight,
+    Light,
+    Balanced,
+    Heavy,
+    Heaviest,
+}
+
+impl Tier {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Tier::VeryLight => "Very light",
+            Tier::Light => "Light",
+            Tier::Balanced => "Balanced",
+            Tier::Heavy => "Heavy",
+            Tier::Heaviest => "Heaviest",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ModelInfo {
     pub id: &'static str,
     pub name: &'static str,
-    pub detail: &'static str,
+    pub tier: Tier,
+    /// Short speed / accuracy note shown next to the tier.
+    pub badge: &'static str,
+    /// Language summary shown in Settings.
+    pub languages: &'static str,
+    /// Hugging Face repo and file (GGUF) the model downloads from.
+    pub repo: &'static str,
     pub file: &'static str,
-    pub size_mb: u32,
-    pub english_only: bool,
+    /// Exact file size in bytes.
+    pub bytes: u64,
+    /// Codes from `LANG_CHOICES` this model can be told to expect.
+    pub langs: &'static [&'static str],
+    /// A whisper.cpp `.bin` from older Hush versions that serves this
+    /// entry until the GGUF is downloaded.
+    pub legacy_file: Option<&'static str>,
 }
 
-pub(crate) const MODELS: [ModelInfo; 3] = [
+impl ModelInfo {
+    pub(crate) fn size_mb(&self) -> u32 {
+        (self.bytes / 1_048_576) as u32
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("https://huggingface.co/handy-computer/{}/resolve/main/{}", self.repo, self.file)
+    }
+
+    /// "Very light · Fastest · 14 languages"
+    pub(crate) fn detail(&self) -> String {
+        format!("{} \u{00b7} {} \u{00b7} {}", self.tier.label(), self.badge, self.languages)
+    }
+}
+
+/// Languages the Settings picker offers, as (ISO code, label).
+pub(crate) const LANG_CHOICES: [(&str, &str); 6] = [
+    ("auto", "Auto"),
+    ("en", "English"),
+    ("sq", "Albanian"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+];
+
+const EU: &[&str] = &["auto", "en", "es", "fr", "de"];
+const ALL: &[&str] = &["auto", "en", "sq", "es", "fr", "de"];
+
+/// Five strong models, lightest first. All Q8_0 (near-lossless) GGUFs from
+/// handy-computer, the transcribe.cpp maintainers, WER-verified against the
+/// reference implementations.
+pub(crate) const MODELS: [ModelInfo; 5] = [
     ModelInfo {
-        id: "fast",
-        name: "Fast",
-        detail: "Base \u{00b7} English only \u{00b7} near-instant",
-        file: "ggml-base.en-q5_1.bin",
-        size_mb: 57,
-        english_only: true,
+        id: "cohere-nano",
+        name: "Cohere Transcribe 2 Nano",
+        tier: Tier::VeryLight,
+        badge: "Fastest",
+        languages: "14 languages",
+        repo: "cohere-transcribe-2.0-nano-gguf",
+        file: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        bytes: 527_797_280,
+        langs: EU,
+        legacy_file: None,
     },
     ModelInfo {
-        id: "balanced",
-        name: "Balanced",
-        detail: "Small \u{00b7} multilingual \u{00b7} best without a GPU",
-        file: "ggml-small-q5_1.bin",
-        size_mb: 181,
-        english_only: false,
+        id: "parakeet-ultra",
+        name: "Parakeet Ultra",
+        tier: Tier::Light,
+        badge: "Fast and accurate",
+        languages: "25 European languages",
+        repo: "parakeet-ultra-gguf",
+        file: "parakeet-ultra-Q8_0.gguf",
+        bytes: 740_363_168,
+        langs: EU,
+        legacy_file: None,
     },
     ModelInfo {
-        id: "best",
-        name: "Best",
-        detail: "Large v3 Turbo \u{00b7} most accurate \u{00b7} fast on a GPU",
-        file: "ggml-large-v3-turbo-q5_0.bin",
-        size_mb: 547,
-        english_only: false,
+        id: "whisper-turbo",
+        name: "Whisper Large v3 Turbo",
+        tier: Tier::Balanced,
+        badge: "Every language",
+        languages: "99 languages incl. Albanian",
+        repo: "whisper-large-v3-turbo-gguf",
+        file: "whisper-large-v3-turbo-Q8_0.gguf",
+        bytes: 886_381_728,
+        langs: ALL,
+        legacy_file: Some("ggml-large-v3-turbo-q5_0.bin"),
+    },
+    ModelInfo {
+        id: "qwen3-asr",
+        name: "Qwen3-ASR 1.7B",
+        tier: Tier::Heavy,
+        badge: "Accurate",
+        languages: "30 languages",
+        repo: "Qwen3-ASR-1.7B-gguf",
+        file: "Qwen3-ASR-1.7B-Q8_0.gguf",
+        bytes: 2_185_030_624,
+        langs: EU,
+        legacy_file: None,
+    },
+    ModelInfo {
+        id: "cohere-2",
+        name: "Cohere Transcribe 2",
+        tier: Tier::Heaviest,
+        badge: "Most accurate",
+        languages: "14 languages",
+        repo: "cohere-transcribe-2.0-gguf",
+        file: "cohere-transcribe-2.0-Q8_0.gguf",
+        bytes: 2_352_361_856,
+        langs: EU,
+        legacy_file: None,
     },
 ];
 
 pub(crate) const CUSTOM_ID: &str = "custom";
 
+/// Fresh install with a GPU: fast, accurate and multilingual.
+pub(crate) const DEFAULT_GPU: &str = "parakeet-ultra";
+/// Fresh install on CPU only: the lightest strong model.
+pub(crate) const DEFAULT_CPU: &str = "cohere-nano";
+
 pub(crate) fn model_info(id: &str) -> Option<ModelInfo> {
     MODELS.iter().copied().find(|m| m.id == id)
+}
+
+/// What an id saved by an older Hush (3-tier whisper picker) becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Legacy {
+    /// Same model family is in the catalog.
+    Catalog(&'static str),
+    /// No catalog twin; keep using the old whisper.cpp file if it's on disk.
+    File(&'static str),
+    Unknown,
+}
+
+pub(crate) fn legacy_model(id: &str) -> Legacy {
+    match id {
+        "best" | "accurate" | "large" | "large-v3-turbo" | "turbo" => Legacy::Catalog("whisper-turbo"),
+        "fast" => Legacy::File("ggml-base.en-q5_1.bin"),
+        "balanced" | "small" => Legacy::File("ggml-small-q5_1.bin"),
+        "parakeet" | "parakeet-v3" => Legacy::Catalog("parakeet-ultra"),
+        "nano" => Legacy::Catalog("cohere-nano"),
+        _ => Legacy::Unknown,
+    }
 }
 
 pub(crate) fn models_dir() -> Option<PathBuf> {
     Some(app_dir()?.join("models"))
 }
 
+/// Path of a legacy file in the models folder, if it's on disk.
+pub(crate) fn legacy_file_path(file: &str) -> Option<String> {
+    let p = models_dir()?.join(file);
+    p.is_file().then(|| p.to_string_lossy().into_owned())
+}
+
 pub(crate) fn model_path(m: &ModelInfo) -> Option<PathBuf> {
     Some(models_dir()?.join(m.file))
 }
 
+/// The file a catalog model runs from: the GGUF, else its legacy file.
+fn installed_path(m: &ModelInfo) -> Option<PathBuf> {
+    let gguf = model_path(m)?;
+    if gguf.is_file() {
+        return Some(gguf);
+    }
+    let old = models_dir()?.join(m.legacy_file?);
+    old.is_file().then_some(old)
+}
+
 pub(crate) fn is_installed(m: &ModelInfo) -> bool {
-    model_path(m).is_some_and(|p| p.is_file())
+    installed_path(m).is_some()
+}
+
+/// Installed only through the older whisper.cpp file (GGUF not downloaded).
+pub(crate) fn uses_legacy_file(m: &ModelInfo) -> bool {
+    installed_path(m).is_some_and(|p| Some(p) != model_path(m))
 }
 
 /// The file to transcribe with for a model id, if it exists on disk.
 pub(crate) fn resolve(id: &str, custom: Option<&str>) -> Option<PathBuf> {
-    let path = if id == CUSTOM_ID {
-        PathBuf::from(custom?)
-    } else {
-        model_path(&model_info(id)?)?
-    };
-    path.is_file().then_some(path)
+    if id == CUSTOM_ID {
+        let path = PathBuf::from(custom?);
+        return path.is_file().then_some(path);
+    }
+    installed_path(&model_info(id)?)
 }
 
-/// `.en` files only speak English, so the language choice is moot.
+/// `.en` whisper files only speak English, so the language choice is moot.
 pub(crate) fn is_english_only(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".en"))
 }
@@ -110,7 +262,7 @@ impl Download {
 pub(crate) fn start_download(m: ModelInfo) -> Arc<Download> {
     let dl = Arc::new(Download {
         downloaded: AtomicU64::new(0),
-        total: AtomicU64::new(m.size_mb as u64 * 1_048_576),
+        total: AtomicU64::new(m.bytes),
         cancel: AtomicBool::new(false),
         status: AtomicU8::new(0),
     });
@@ -133,19 +285,27 @@ pub(crate) fn start_download(m: ModelInfo) -> Arc<Download> {
 fn download_blocking(m: &ModelInfo, dl: &Download) -> Result<(), String> {
     let dir = models_dir().ok_or("no app data dir")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", m.file);
-    let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
-    if let Some(len) = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()) {
+    let part = dir.join(format!("{}.part", m.file));
+    let result = fetch_to(&m.url(), &part, dl);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result?;
+    std::fs::rename(&part, dir.join(m.file)).map_err(|e| e.to_string())
+}
+
+fn fetch_to(url: &str, part: &Path, dl: &Download) -> Result<(), String> {
+    let resp = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let expected = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
+    if let Some(len) = expected {
         dl.total.store(len, Ordering::Relaxed);
     }
-    let part = dir.join(format!("{}.part", m.file));
-    let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    let mut out = std::fs::File::create(part).map_err(|e| e.to_string())?;
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0u64;
     loop {
         if dl.cancel.load(Ordering::Relaxed) {
-            drop(out);
-            let _ = std::fs::remove_file(&part);
             return Err("cancelled".into());
         }
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
@@ -153,16 +313,24 @@ fn download_blocking(m: &ModelInfo, dl: &Download) -> Result<(), String> {
             break;
         }
         out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        got += n as u64;
         dl.downloaded.fetch_add(n as u64, Ordering::Relaxed);
     }
     out.flush().map_err(|e| e.to_string())?;
-    drop(out);
-    std::fs::rename(&part, dir.join(m.file)).map_err(|e| e.to_string())?;
+    // A dropped connection ends the stream early without an error.
+    if expected.is_some_and(|len| len != got) {
+        return Err(format!("incomplete download ({got} bytes)"));
+    }
     Ok(())
 }
 
+/// Delete a catalog model (and the older whisper.cpp file it may run from).
 pub(crate) fn delete_model(m: &ModelInfo) {
-    if let Some(path) = model_path(m) {
+    let mut paths: Vec<PathBuf> = model_path(m).into_iter().collect();
+    if let (Some(dir), Some(old)) = (models_dir(), m.legacy_file) {
+        paths.push(dir.join(old));
+    }
+    for path in paths {
         unload_if(&path);
         let _ = std::fs::remove_file(path);
     }
@@ -170,10 +338,7 @@ pub(crate) fn delete_model(m: &ModelInfo) {
 
 // --------------------------------------------------------------- inference
 
-/// Language codes the settings offer ("auto" = detect).
-pub(crate) const LANGS: &[&str] = &["auto", "en", "es", "fr", "de", "it", "pt", "nl"];
-
-/// Whether whisper can run on a GPU (Vulkan) on this PC. Probed once.
+/// Whether a GPU (Vulkan) is usable on this PC. Probed once.
 /// `HUSH_CPU=1` forces the CPU path (debugging, benchmarks).
 pub(crate) fn gpu_available() -> bool {
     static GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -183,73 +348,124 @@ pub(crate) fn gpu_available() -> bool {
         }
         #[cfg(feature = "gpu")]
         {
-            let devices = whisper_rs::vulkan::list_devices();
-            for d in &devices {
-                eprintln!("hush: GPU {}: {} ({} MB)", d.id, d.name, d.vram.total / 1_048_576);
+            init_logging();
+            let mut any = false;
+            for d in transcribe_cpp::devices() {
+                if matches!(d.device_type, DeviceType::Gpu | DeviceType::Igpu) {
+                    eprintln!("hush: GPU {} ({}, {} MB)", d.description, d.kind, d.memory_total / 1_048_576);
+                    any = true;
+                }
             }
-            !devices.is_empty()
+            any
         }
         #[cfg(not(feature = "gpu"))]
         false
     })
 }
 
-/// Loaded model, kept warm between dictations. The bool is "on GPU".
-static CONTEXT: Mutex<Option<(PathBuf, Arc<WhisperContext>, bool)>> = Mutex::new(None);
-
-fn load(path: &str, gpu: bool) -> Result<WhisperContext, String> {
-    let mut params = WhisperContextParameters::default();
-    params.use_gpu(gpu);
-    WhisperContext::new_with_params(path, params).map_err(|e| format!("load model: {e}"))
+/// Route native logs into the (unset) `log` facade: quiet, like whisper-rs was.
+/// `HUSH_NATIVE_LOG=1` keeps transcribe.cpp's own stderr output.
+fn init_logging() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("HUSH_NATIVE_LOG").is_none() {
+            transcribe_cpp::init_logging();
+        }
+    });
 }
 
-fn context(path: &Path) -> Result<(Arc<WhisperContext>, bool), String> {
-    let mut slot = CONTEXT.lock().unwrap();
-    if let Some((p, ctx, gpu)) = slot.as_ref()
-        && p == path
-    {
-        return Ok((ctx.clone(), *gpu));
-    }
-    whisper_rs::install_logging_hooks();
-    let file = path.to_str().ok_or("bad model path")?;
+/// The one model kept warm between dictations. Switching models drops the
+/// old one first, so only one sits in RAM / VRAM at a time.
+struct Loaded {
+    path: PathBuf,
+    session: Session,
+    gpu: bool,
+    /// Language codes the model accepts as a hint (empty = none).
+    languages: Vec<String>,
+    whisper_prompt: bool,
+    vocabulary: bool,
+    context_prompt: bool,
+}
+
+static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+
+fn threads() -> i32 {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // Linux: leave a core for the UI / X server (2-CPU VMs froze otherwise).
+    let cores = if cfg!(target_os = "linux") { cores.saturating_sub(1).max(1) } else { cores };
+    cores.min(8) as i32
+}
+
+fn load_with(path: &Path, backend: Backend) -> Result<Model, String> {
+    let opts = ModelOptions { backend, ..Default::default() };
+    Model::load_with(path, &opts).map_err(|e| format!("load model: {e}"))
+}
+
+fn load(path: &Path) -> Result<Loaded, String> {
+    init_logging();
     // GPU first; any failure there (driver, VRAM) falls back to the CPU.
-    let (ctx, gpu) = match gpu_available() {
-        true => match load(file, true) {
-            Ok(ctx) => (ctx, true),
+    let model = if gpu_available() {
+        match load_with(path, Backend::Auto) {
+            Ok(m) => m,
             Err(e) => {
                 eprintln!("hush: GPU load failed ({e}), using CPU");
-                (load(file, false)?, false)
+                load_with(path, Backend::Cpu)?
             }
-        },
-        false => (load(file, false)?, false),
+        }
+    } else {
+        load_with(path, Backend::Cpu)?
     };
-    let ctx = Arc::new(ctx);
-    *slot = Some((path.to_path_buf(), ctx.clone(), gpu));
-    Ok((ctx, gpu))
+    let gpu = model.device().is_ok_and(|d| matches!(d.device_type, DeviceType::Gpu | DeviceType::Igpu));
+    let languages = model.capabilities().map(|c| c.languages).unwrap_or_default();
+    let session = model
+        .session_with(&SessionOptions { n_threads: threads(), ..Default::default() })
+        .map_err(|e| format!("open session: {e}"))?;
+    eprintln!("hush: loaded {} ({}) on {}", model.arch(), model.variant(), model.backend());
+    Ok(Loaded {
+        path: path.to_path_buf(),
+        session,
+        gpu,
+        languages,
+        whisper_prompt: model.supports(Feature::InitialPrompt),
+        vocabulary: model.supports(Feature::Vocabulary),
+        context_prompt: model.supports(Feature::ContextPrompt),
+    })
 }
 
-/// Decoder state from the last dictation, reused by the next one.
-static STATE: Mutex<Option<(PathBuf, WhisperState)>> = Mutex::new(None);
+/// Make `path` the loaded model. Returns whether it had to load.
+fn ensure_loaded(slot: &mut Option<Loaded>, path: &Path) -> Result<bool, String> {
+    if slot.as_ref().is_some_and(|l| l.path == path) {
+        return Ok(false);
+    }
+    // Free the old model before loading the next one.
+    *slot = None;
+    *slot = Some(load(path)?);
+    Ok(true)
+}
 
 fn unload_if(path: &Path) {
-    {
-        let mut st = STATE.lock().unwrap();
-        if st.as_ref().is_some_and(|(p, _)| p == path) {
-            *st = None;
-        }
-    }
-    let mut slot = CONTEXT.lock().unwrap();
-    if slot.as_ref().is_some_and(|(p, _, _)| p == path) {
+    let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|l| l.path == path) {
         *slot = None;
     }
 }
 
 /// Load the model ahead of the first dictation (no-op if already warm).
 pub(crate) fn preload(path: &Path) {
-    if context(path).is_ok() && STATE.lock().unwrap().is_none() {
-        // Warm the state with half a second of silence so the first
-        // auto-detect dictation is fast too.
-        let _ = transcribe(path, &[0.0; 8_000], "en", "");
+    let fresh = {
+        let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        match ensure_loaded(&mut slot, path) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                eprintln!("hush: preload failed: {e}");
+                return;
+            }
+        }
+    };
+    if fresh {
+        // One pass over silence warms GPU pipelines and buffers, so the
+        // first real dictation is fast too.
+        let _ = transcribe(path, &[0.0; 17_600], "en", "", &[]);
     }
 }
 
@@ -260,92 +476,147 @@ pub(crate) struct Transcript {
     pub gpu: bool,
 }
 
-/// Transcribe 16 kHz mono samples. `language` is "auto" or an ISO code;
-/// `prompt` biases spelling (dictionary words).
+/// Build the run options for one dictation. `prompt` is the dictionary as a
+/// plain list (whisper's initial prompt); `words` the same terms for models
+/// with a native vocabulary slot.
+fn run_options(l: &Loaded, language: &str, prompt: &str, words: &[String]) -> RunOptions {
+    let hint = (language != "auto" && l.languages.iter().any(|c| c == language)).then(|| language.to_string());
+    let mut opts = RunOptions { language: hint, timestamps: TimestampKind::None, ..Default::default() };
+    if l.whisper_prompt {
+        opts.family = Some(RunExtension::Whisper(WhisperRunOptions {
+            initial_prompt: (!prompt.is_empty()).then(|| prompt.to_string()),
+            // Never carry the previous dictation's text into this one.
+            condition_on_prev_tokens: Some(false),
+            ..Default::default()
+        }));
+    } else if l.vocabulary && !words.is_empty() {
+        opts.vocabulary = words.iter().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).take(64).collect();
+    } else if l.context_prompt && !prompt.is_empty() {
+        opts.prompt = Some(prompt.to_string());
+    }
+    opts
+}
+
+/// Text of a run; a truncated or looping decode still returns what it got.
+fn text_of(result: Result<transcribe_cpp::Transcript, TcError>) -> Result<String, TcError> {
+    match result {
+        Ok(t) => Ok(t.text),
+        Err(TcError::OutputTruncated { partial: Some(t), .. } | TcError::OutputRepetition { partial: Some(t), .. }) => {
+            Ok(t.text)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Transcribe 16 kHz mono samples. `language` is "auto" or an ISO code (ignored
+/// by models that can't take it); `prompt` / `words` bias spelling.
 pub(crate) fn transcribe(
     path: &Path,
     samples: &[f32],
     language: &str,
     prompt: &str,
+    words: &[String],
 ) -> Result<Transcript, String> {
     let t0 = Instant::now();
-    let (ctx, gpu) = context(path)?;
+    let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut slot, path)?;
     let load_ms = t0.elapsed().as_millis();
     let t1 = Instant::now();
-    // Reuse the warm state: it keeps the last clip's encoder size, which
-    // keeps language auto-detect on the short window (see below).
-    let mut slot = STATE.lock().unwrap();
-    let (mut state, warm) = match slot.take() {
-        Some((p, st)) if p == path => (st, true),
-        _ => (ctx.create_state().map_err(|e| e.to_string())?, false),
-    };
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    // Linux: leave a core for the UI / X server (2-CPU VMs froze otherwise).
-    let cores = if cfg!(target_os = "linux") { cores.saturating_sub(1).max(1) } else { cores };
-    let threads = cores.min(8) as i32;
+    let l = slot.as_mut().ok_or("model not loaded")?;
     let lang = if is_english_only(path) { "en" } else { language };
-    // Whisper is trained on 30 s windows. Shrinking the encoder context to
-    // the clip is a big CPU speedup but costs accuracy (worst on turbo), so
-    // only the CPU path does it; a GPU encodes the full window in tens of ms.
-    // HUSH_FULL_CTX=1 forces the full window on CPU too.
-    let audio_ctx = if !gpu && std::env::var_os("HUSH_FULL_CTX").is_none() {
-        let secs = samples.len() as f32 / 16_000.0;
-        let frames = ((secs * 50.0) as i32 + 128 + 63) / 64 * 64;
-        (frames < 1500).then_some(frames)
-    } else {
-        None
-    };
-    // Beam search: a bit more accurate, costs decoder time. Off by default
-    // (speed first); HUSH_BEAM=<n> turns it on for comparison.
-    let beam = std::env::var("HUSH_BEAM").ok().and_then(|v| v.parse::<i32>().ok()).filter(|n| *n > 1);
-    let base = |lang: &'static str| {
-        let strategy = match beam {
-            Some(beam_size) => SamplingStrategy::BeamSearch { beam_size, patience: -1.0 },
-            None => SamplingStrategy::Greedy { best_of: 1 },
-        };
-        let mut params = FullParams::new(strategy);
-        params.set_n_threads(threads);
-        params.set_translate(false);
-        params.set_no_timestamps(true);
-        params.set_single_segment(true);
-        params.set_suppress_blank(true);
-        // No "(music)" / "[BLANK_AUDIO]"-style tokens, and never carry the
-        // previous dictation's text into this one (warm state is reused).
-        params.set_suppress_nst(true);
-        params.set_no_context(true);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        params.set_language(Some(lang));
-        if let Some(frames) = audio_ctx {
-            params.set_audio_ctx(frames);
+    let opts = run_options(l, lang, prompt, words);
+    let text = match text_of(l.session.run(samples, &opts)) {
+        Ok(text) => text,
+        // A request shape this model can't take (language, prompt): retry plain.
+        Err(TcError::Unsupported(e) | TcError::InvalidArgument(e)) => {
+            eprintln!("hush: retrying without hints ({e})");
+            text_of(l.session.run(samples, &RunOptions::default())).map_err(|e| e.to_string())?
         }
-        params
+        Err(e) => return Err(e.to_string()),
     };
-    // Language auto-detect runs before whisper.cpp applies audio_ctx, so on
-    // a fresh state it would encode a full 30 s window (4-5x slower). A tiny
-    // primer pass sets the state's context size first; warm states skip it.
-    if lang == "auto" && audio_ctx.is_some() && !warm {
-        let mut primer = base("en");
-        primer.set_max_tokens(1);
-        primer.set_temperature_inc(0.0);
-        let n = samples.len().min(16_000);
-        state.full(primer, &samples[..n]).map_err(|e| e.to_string())?;
-    }
-    let lang: &'static str = LANGS.iter().copied().find(|l| *l == lang).unwrap_or("auto");
-    let mut params = base(lang);
-    if !prompt.is_empty() {
-        params.set_initial_prompt(prompt);
-    }
-    state.full(params, samples).map_err(|e| e.to_string())?;
-    let n = state.full_n_segments();
-    let mut text = String::new();
-    for i in 0..n {
-        if let Some(seg) = state.get_segment(i) {
-            text.push_str(&seg.to_str_lossy().map_err(|e| e.to_string())?);
+    Ok(Transcript { text: text.trim().to_string(), load_ms, infer_ms: t1.elapsed().as_millis(), gpu: l.gpu })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_has_five_models_lightest_first() {
+        assert_eq!(MODELS.len(), 5);
+        let tiers: Vec<_> = MODELS.iter().map(|m| m.tier).collect();
+        assert_eq!(tiers, [Tier::VeryLight, Tier::Light, Tier::Balanced, Tier::Heavy, Tier::Heaviest]);
+        for pair in MODELS.windows(2) {
+            assert!(pair[0].bytes < pair[1].bytes, "{} should be smaller than {}", pair[0].id, pair[1].id);
         }
     }
-    *slot = Some((path.to_path_buf(), state));
-    Ok(Transcript { text: text.trim().to_string(), load_ms, infer_ms: t1.elapsed().as_millis(), gpu })
+
+    #[test]
+    fn catalog_ids_and_files_are_unique_ggufs() {
+        let mut ids: Vec<_> = MODELS.iter().map(|m| m.id).collect();
+        let mut files: Vec<_> = MODELS.iter().map(|m| m.file).collect();
+        ids.sort();
+        ids.dedup();
+        files.sort();
+        files.dedup();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(files.len(), 5);
+        for m in MODELS {
+            assert!(m.file.ends_with("-Q8_0.gguf"), "{}", m.file);
+            assert!(m.repo.ends_with("-gguf"), "{}", m.repo);
+            assert_ne!(m.id, CUSTOM_ID);
+            assert!(m.url().starts_with("https://huggingface.co/handy-computer/"));
+            assert!(m.url().ends_with(m.file));
+            assert!(m.size_mb() > 400, "{} is a toy-sized model", m.id);
+            assert!(!m.name.is_empty() && !m.badge.is_empty() && !m.languages.is_empty());
+        }
+    }
+
+    #[test]
+    fn model_languages_are_picker_choices() {
+        let codes: Vec<_> = LANG_CHOICES.iter().map(|(c, _)| *c).collect();
+        for m in MODELS {
+            assert_eq!(m.langs.first(), Some(&"auto"), "{} must offer auto-detect", m.id);
+            assert!(m.langs.contains(&"en"));
+            for l in m.langs {
+                assert!(codes.contains(l), "{} offers unknown language {l}", m.id);
+            }
+        }
+        // Albanian only where the model knows it.
+        let sq: Vec<_> = MODELS.iter().filter(|m| m.langs.contains(&"sq")).map(|m| m.id).collect();
+        assert_eq!(sq, ["whisper-turbo"]);
+    }
+
+    #[test]
+    fn defaults_and_legacy_ids_point_into_the_catalog() {
+        assert!(model_info(DEFAULT_GPU).is_some());
+        assert!(model_info(DEFAULT_CPU).is_some());
+        for id in ["best", "accurate", "large-v3-turbo", "parakeet", "nano"] {
+            match legacy_model(id) {
+                Legacy::Catalog(new) => assert!(model_info(new).is_some(), "{id} -> {new}"),
+                other => panic!("{id}: {other:?}"),
+            }
+        }
+        assert_eq!(legacy_model("best"), Legacy::Catalog("whisper-turbo"));
+        assert_eq!(legacy_model("fast"), Legacy::File("ggml-base.en-q5_1.bin"));
+        assert_eq!(legacy_model("balanced"), Legacy::File("ggml-small-q5_1.bin"));
+        assert_eq!(legacy_model("whatever"), Legacy::Unknown);
+        for m in MODELS {
+            assert_eq!(legacy_model(m.id), Legacy::Unknown, "catalog ids are not legacy");
+        }
+    }
+
+    #[test]
+    fn whisper_turbo_keeps_the_old_large_v3_turbo_file() {
+        let m = model_info("whisper-turbo").unwrap();
+        assert_eq!(m.legacy_file, Some("ggml-large-v3-turbo-q5_0.bin"));
+        assert!(MODELS.iter().filter(|m| m.legacy_file.is_some()).count() == 1);
+    }
+
+    #[test]
+    fn detail_reads_tier_badge_languages() {
+        let m = model_info("cohere-nano").unwrap();
+        assert_eq!(m.detail(), "Very light \u{00b7} Fastest \u{00b7} 14 languages");
+        assert_eq!(m.size_mb(), 503);
+    }
 }
