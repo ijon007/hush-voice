@@ -35,6 +35,7 @@ use main_window::MainWindow;
 use overlay::{PERSIST_OVERLAY, show_overlay};
 
 fn main() {
+    launch::trace("process main");
     crashlog::install();
     #[cfg(target_os = "linux")]
     {
@@ -59,7 +60,9 @@ fn main() {
     if !single_instance::claim(!(launch.autostart || launch.minimized)) {
         return;
     }
+    launch::trace("instance claimed");
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
+        launch::trace("gpui ready");
         cx.text_system()
             .add_fonts(assets::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
             .expect("embedded fonts load");
@@ -68,18 +71,25 @@ fn main() {
         // Installs from before --autostart existed: upgrade the startup command in place.
         prefs::autostart::refresh_command();
         let hidden = launch.start_hidden(prefs::prefs(cx).start_minimized);
+        launch::trace("prefs loaded");
         let keep = prefs::prefs(cx).keep_history;
         history::init(cx, keep);
         register_hotkey(cx);
-        update::init(cx);
+        launch::trace("hotkey ready");
+        // At login the network is often not up yet, so a check now would just fail
+        // silently and never retry; wait a bit then.
+        update::init(cx, if launch.autostart { Duration::from_secs(30) } else { Duration::ZERO });
         tray::init(cx);
+        launch::trace("tray ready");
 
         // Hotkey, tray and update checks are live before the (slowest) window.
         open_main(cx, hidden);
+        launch::trace(if hidden { "main window created (hidden)" } else { "main window created" });
 
         if PERSIST_OVERLAY {
             show_overlay(cx);
         }
+        prewarm_model(cx, Duration::from_millis(if launch.autostart { 8_000 } else { 1_500 }));
 
         if !hidden {
             cx.activate(true);
@@ -156,6 +166,20 @@ pub(crate) fn show_main_window(cx: &mut App) {
     }
     open_main(cx, false);
     cx.activate(true);
+}
+
+/// Load the selected Whisper model in the background shortly after launch, so the
+/// first dictation of the session doesn't pay the model load. `delay` keeps it
+/// off the login rush; no-op when no model is downloaded yet.
+fn prewarm_model(cx: &App, delay: Duration) {
+    let p = prefs::prefs(cx);
+    let Some(path) = engine::resolve(&p.model, p.custom_model.as_deref()) else { return };
+    let _ = std::thread::Builder::new().name("model-prewarm".into()).spawn(move || {
+        std::thread::sleep(delay);
+        launch::trace("model prewarm start");
+        engine::preload(&path);
+        launch::trace("model prewarm done");
+    });
 }
 
 /// Designed size of the main window (logical px).

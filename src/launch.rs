@@ -1,5 +1,9 @@
 //! Launch flags (`--autostart`, `--minimized`), the "start hidden?" rule, the
-//! command Windows runs at login.
+//! command Windows runs at login, and an opt-in startup trace
+//! (`HUSH_STARTUP_TRACE=1` writes %APPDATA%\hush-voice\logs\startup.log).
+
+use std::sync::OnceLock;
+use std::time::Instant;
 
 pub(crate) const AUTOSTART_FLAG: &str = "--autostart";
 pub(crate) const MINIMIZED_FLAG: &str = "--minimized";
@@ -75,6 +79,25 @@ pub(crate) fn desktop_with_flag(body: &str) -> Option<String> {
         })
         .collect();
     changed.then(|| lines.join("\n"))
+}
+
+static T0: OnceLock<Instant> = OnceLock::new();
+
+/// Append "<ms since first call> <label>" to the startup log when
+/// `HUSH_STARTUP_TRACE` is set; otherwise just a cheap env check.
+pub(crate) fn trace(label: &str) {
+    let t0 = *T0.get_or_init(Instant::now);
+    if std::env::var_os("HUSH_STARTUP_TRACE").is_none() {
+        return;
+    }
+    use std::io::Write;
+    let Some(dir) = crate::crashlog::logs_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) =
+        std::fs::OpenOptions::new().create(true).append(true).open(dir.join("startup.log"))
+    {
+        let _ = writeln!(f, "{:>6} ms  {label}", t0.elapsed().as_millis());
+    }
 }
 
 #[cfg(test)]
