@@ -489,11 +489,15 @@ pub(crate) fn shape_overlay(w: i32, h: i32, (x, y, cw, ch): (i32, i32, i32, i32)
         let Some((win, ..)) = own_windows(d).into_iter().find(|(_, ww, hh)| *ww == w && *hh == h) else {
             return false;
         };
-        // One rectangle per row approximating the rounded ends.
-        let r = ch as f32 / 2.0;
+        // One rectangle per row approximating the rounded ends. The radius is
+        // half the short side: horizontal capsules round left/right, vertical
+        // ones (pill at the left/right of the screen) round top/bottom.
+        let r = cw.min(ch) as f32 / 2.0;
         let mut rects: Vec<xlib::XRectangle> = (0..ch)
             .map(|row| {
-                let dy = (row as f32 + 0.5 - r).abs();
+                let mid = row as f32 + 0.5;
+                // Distance past the straight part of the capsule (0 in the middle).
+                let dy = (r - mid).max(mid - (ch as f32 - r)).max(0.0);
                 let inset = (r - (r * r - dy * dy).max(0.0).sqrt()).round() as i32;
                 xlib::XRectangle {
                     x: (x + inset) as i16,
