@@ -1066,7 +1066,7 @@ fn apply_overlay_dwm(_window: &Window) {
 /// GPUI gives the popup WS_CAPTION + WS_EX_WINDOWEDGE, which Windows draws as a
 /// hairline frame around the transparent pill window. Strip every frame bit.
 #[cfg(windows)]
-unsafe fn strip_window_frame(hwnd: windows::Win32::Foundation::HWND) {
+pub(crate) unsafe fn strip_window_frame(hwnd: windows::Win32::Foundation::HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION,

@@ -336,15 +336,14 @@ impl MainWindow {
     }
 
     fn render_about(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::update::{Status, VERSION, check, updates};
+        use crate::update::{Status, VERSION, updates};
         let u = updates(cx);
         let (detail, control): (SharedString, AnyElement) = match (&u.available, u.status) {
             (Some(r), _) => {
-                let url = r.url.clone();
                 (
                     format!("Hush {VERSION} \u{00b7} version {} is available", r.version).into(),
                     outline_button(t, "open-update", "Get update")
-                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .on_click(|_, _, cx| crate::update_wizard::open(cx, false))
                         .into_any_element(),
                 )
             }
@@ -358,7 +357,7 @@ impl MainWindow {
                 .into(),
                 outline_button(t, "check-update", "Check for updates")
                     .when(status == Status::Checking, |el| el.opacity(0.5))
-                    .on_click(|_, _, cx| check(cx))
+                    .on_click(|_, _, cx| crate::update_wizard::open(cx, true))
                     .into_any_element(),
             ),
         };

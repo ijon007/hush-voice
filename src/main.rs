@@ -19,8 +19,12 @@ mod single_instance;
 mod sounds;
 mod text_field;
 mod theme;
+mod installer;
 mod tray;
+mod tray_menu;
+mod ui_kit;
 mod update;
+mod update_wizard;
 mod widgets;
 
 use std::time::Duration;
@@ -52,6 +56,42 @@ fn main() {
     }
     if args.len() >= 3 && args[1] == "--download" {
         std::process::exit(cli_download(&args[2]));
+    }
+    // Setup modes (Hush-Setup-*.exe, --install, --update, --uninstall,
+    // --preview-installer) and the update wizard preview run on their own,
+    // without the tray / hotkey / single-instance claim.
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if let Some(mode) = installer::mode_from(&args, &exe_name) {
+        std::process::exit(installer::run(mode));
+    }
+    if args.iter().skip(1).any(|a| a == "--preview-update") {
+        ui_kit::run_standalone(|cx| {
+            update::init_preview(cx);
+            update_wizard::open_preview(cx, -300.);
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+        return;
+    }
+    if args.iter().skip(1).any(|a| a == "--preview-tray") {
+        ui_kit::run_standalone(|cx| {
+            update::init_preview(cx);
+            tray_menu::open_preview(cx);
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+        return;
     }
     let launch = launch::LaunchArgs::from_env();
     // A second copy would fight the first for the hotkey and tray icon. Hand over
