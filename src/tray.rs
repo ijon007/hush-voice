@@ -1,4 +1,4 @@
-//! System tray icon (dark tile) with Open Hush / Quit, and hiding the main
+//! System tray icon (dark tile) with Open Hush / Check for updates / Quit (a custom menu on Windows), and hiding the main
 //! window to the tray. The hotkey keeps working while the window is hidden.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -198,10 +198,15 @@ pub(crate) fn init(cx: &mut App) {
     let (open_id, quit_id) = (tray_icon::menu::MenuId::new("hush-open"), tray_icon::menu::MenuId::new("hush-quit"));
     #[cfg(not(target_os = "linux"))]
     {
-        let mut builder = TrayIconBuilder::new()
-            .with_tooltip("Hush")
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false);
+        let mut builder = TrayIconBuilder::new().with_tooltip("Hush");
+        // Windows: right-click opens our own Hush-styled menu (tray_menu.rs)
+        // instead of the native Win32 popup.
+        #[cfg(not(windows))]
+        {
+            builder = builder.with_menu(Box::new(menu)).with_menu_on_left_click(false);
+        }
+        #[cfg(windows)]
+        drop(menu);
         // Exe resource 1 is the dark tile icon (build.rs).
         #[cfg(windows)]
         if let Ok(icon) = tray_icon::Icon::from_resource(1, None) {
@@ -251,15 +256,20 @@ pub(crate) fn init(cx: &mut App) {
         loop {
             Timer::after(Duration::from_millis(100)).await;
             let mut want_show = crate::single_instance::take_show_request();
+            let mut want_menu = false;
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    want_show = true;
+                match event {
+                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
+                        want_show = true;
+                    }
+                    TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. } => {
+                        want_menu = cfg!(windows);
+                    }
+                    _ => {}
                 }
+            }
+            if want_menu {
+                let _ = cx.update(|cx| crate::tray_menu::toggle(cx));
             }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == open_id {

@@ -153,6 +153,20 @@ pub(super) fn outline_button(t: Theme, id: impl Into<gpui::ElementId>, label: &'
         .child(label)
 }
 
+/// "Very light · Fastest · 14 languages · 503 MB"; a model still running from
+/// the older whisper.cpp file says so.
+fn model_detail(m: &engine::ModelInfo) -> String {
+    let size = match m.size_mb() {
+        mb if mb >= 1024 => format!("{:.1} GB", mb as f32 / 1024.),
+        mb => format!("{mb} MB"),
+    };
+    if engine::uses_legacy_file(m) {
+        format!("{} \u{00b7} using your older Whisper file", m.detail())
+    } else {
+        format!("{} \u{00b7} {size}", m.detail())
+    }
+}
+
 /// Small segmented control: the selected option sits on a raised surface.
 pub(super) fn segmented<T: Copy + PartialEq + 'static>(
     t: Theme,
@@ -322,15 +336,14 @@ impl MainWindow {
     }
 
     fn render_about(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::update::{Status, VERSION, check, updates};
+        use crate::update::{Status, VERSION, updates};
         let u = updates(cx);
         let (detail, control): (SharedString, AnyElement) = match (&u.available, u.status) {
             (Some(r), _) => {
-                let url = r.url.clone();
                 (
                     format!("Hush {VERSION} \u{00b7} version {} is available", r.version).into(),
                     outline_button(t, "open-update", "Get update")
-                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .on_click(|_, _, cx| crate::update_wizard::open(cx, false))
                         .into_any_element(),
                 )
             }
@@ -344,7 +357,7 @@ impl MainWindow {
                 .into(),
                 outline_button(t, "check-update", "Check for updates")
                     .when(status == Status::Checking, |el| el.opacity(0.5))
-                    .on_click(|_, _, cx| check(cx))
+                    .on_click(|_, _, cx| crate::update_wizard::open(cx, true))
                     .into_any_element(),
             ),
         };
@@ -550,7 +563,7 @@ impl MainWindow {
         // Language only matters for multilingual models.
         let multilingual = match engine::resolve(&p.model, p.custom_model.as_deref()) {
             Some(path) => !engine::is_english_only(&path),
-            None => engine::model_info(&p.model).is_some_and(|m| !m.english_only),
+            None => engine::model_info(&p.model).is_some(),
         };
         let entity = cx.entity();
         let mut groups = div()
@@ -559,13 +572,12 @@ impl MainWindow {
             .gap(px(24.))
             .child(group(t, "Model", vec![self.render_model_list(t, cx).into_any_element()]));
         if multilingual {
-            let langs: [(&'static str, &'static str); 5] = [
-                ("auto", "Auto"),
-                ("en", "English"),
-                ("es", "Spanish"),
-                ("fr", "French"),
-                ("de", "German"),
-            ];
+            // Only the languages the selected model knows (custom files: all).
+            let langs: Vec<(&'static str, &'static str)> = engine::LANG_CHOICES
+                .iter()
+                .copied()
+                .filter(|(code, _)| engine::model_info(&p.model).is_none_or(|m| m.langs.contains(code)))
+                .collect();
             let current: &'static str =
                 langs.iter().find(|(code, _)| *code == p.language).map(|(c, _)| *c).unwrap_or("auto");
             groups = groups.child(group(
@@ -777,7 +789,7 @@ impl MainWindow {
                     .active(move |s| s.bg(t.surface_active))
                     .cursor_pointer()
             })
-            .child(row_text(t, m.name, format!("{} \u{00b7} {} MB", m.detail, m.size_mb)))
+            .child(row_text(t, m.name, model_detail(&m)))
             .child(div().flex_none().child(control))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if engine::is_installed(&m) && prefs(cx).model != m.id {
@@ -797,7 +809,7 @@ impl MainWindow {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
                 .into(),
-            None => "Advanced \u{00b7} use your own whisper.cpp .bin file".into(),
+            None => "Advanced \u{00b7} use your own GGUF or whisper.cpp .bin file".into(),
         };
         let has_path = path.is_some();
         div()
@@ -825,8 +837,8 @@ impl MainWindow {
                         |this, _, _, cx| {
                             cx.stop_propagation();
                             let picked = rfd::FileDialog::new()
-                                .set_title("Choose a whisper.cpp model")
-                                .add_filter("Whisper model", &["bin"])
+                                .set_title("Choose a speech model")
+                                .add_filter("Speech model", &["gguf", "bin"])
                                 .pick_file();
                             if let Some(file) = picked {
                                 this.dot_nonce += 1;

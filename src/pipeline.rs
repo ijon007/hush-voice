@@ -265,7 +265,7 @@ pub(crate) fn run(
     let seconds = samples.len() as f32 / rate.max(1) as f32;
     let Some(clip) = prepare(samples, rate) else { return Ok(None) };
     let prompt = vocabulary_prompt(&s.words);
-    let t = engine::transcribe(model, &clip, &s.language, &prompt)?;
+    let t = engine::transcribe(model, &clip, &s.language, &prompt, &s.words)?;
     let text = postprocess(&strip_prompt_echo(&t.text, &prompt), s.style, &s.shortcuts);
     if text.is_empty() {
         return Ok(None);

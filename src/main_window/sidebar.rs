@@ -74,7 +74,7 @@ impl MainWindow {
                     .text_color(t.primary_text),
             )
             .child(if downloading { "Updating\u{2026}" } else { "Update now" })
-            .on_click(|_, _, cx| crate::update::install(cx));
+            .on_click(|_, _, cx| crate::update_wizard::open(cx, false));
         Some(fade_in(pill, "update-in", 0, true))
     }
 
