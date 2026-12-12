@@ -8,6 +8,7 @@ mod hotkey;
 mod main_window;
 mod models;
 mod engine;
+mod escape;
 mod history;
 mod paste;
 mod overlay;

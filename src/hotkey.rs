@@ -7,8 +7,10 @@ use global_hotkey::{
 use gpui::{App, Global, Timer};
 
 use crate::chord::Chord;
+use crate::escape;
 use crate::overlay::{
-    OverlayState, hide_overlay, overlay_visible_unlocked, show_overlay, toggle_lock,
+    OverlayState, cancel_active, cancellable, hide_overlay, overlay_visible_unlocked, show_overlay,
+    toggle_lock,
 };
 use crate::prefs::prefs;
 
@@ -34,17 +36,16 @@ pub(crate) fn register_hotkey(cx: &mut App) {
         toggle: Chord::toggle_default(),
         capturing: false,
     });
-    cx.set_global(OverlayState {
-        handle: None,
-        locked: false,
-        target: 0,
-    });
+    cx.set_global(OverlayState::idle());
     reload(cx);
 
     cx.spawn(async move |cx| {
         let mut lock_was_down = false;
         let mut hold_was_down = false;
         let mut up_polls = 0u32;
+        // Esc canceled while the hold chord was still down: its auto-repeat must
+        // not open a fresh pill until the chord is released.
+        let mut esc_latched = false;
         loop {
             Timer::after(Duration::from_millis(16)).await;
             let _ = cx.update(|cx| {
@@ -52,6 +53,17 @@ pub(crate) fn register_hotkey(cx: &mut App) {
                     let s = cx.global::<HotkeyService>();
                     (s.capturing, s.push_to_talk.map(|h| h.id()), s.hold.clone(), s.toggle.clone())
                 };
+                let hold_down = chord_down(&hold);
+                let lock_down = chord_down(&toggle);
+                if !hold_down {
+                    esc_latched = false;
+                }
+                // Esc is only ours while recording or transcribing; idle, it goes
+                // to the app in front.
+                escape::set_armed(!capturing && cancellable(cx));
+                if escape::take_pressed() && cancel_active(cx) {
+                    esc_latched = hold_down;
+                }
                 while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                     if capturing || ptt != Some(event.id()) {
                         continue;
@@ -64,13 +76,12 @@ pub(crate) fn register_hotkey(cx: &mut App) {
                         continue;
                     }
                     match event.state {
+                        HotKeyState::Pressed if esc_latched => {}
                         HotKeyState::Pressed => show_overlay(cx),
                         HotKeyState::Released => hide_overlay(cx),
                     }
                 }
 
-                let hold_down = chord_down(&hold);
-                let lock_down = chord_down(&toggle);
                 if capturing {
                     lock_was_down = lock_down;
                     hold_was_down = hold_down;
