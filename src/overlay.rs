@@ -35,11 +35,14 @@ pub(crate) struct OverlayState {
     /// Whisper runs in flight, each with the pill window it shows in. An id that
     /// is no longer here was canceled: its result must never be typed or saved.
     jobs: Tracker<WindowHandle<RecordingPill>>,
+    /// Pill windows currently showing an alert card (canceled / error) until
+    /// its hold timer ends. A new recording dismisses them early.
+    cards: Tracker<WindowHandle<RecordingPill>>,
 }
 
 impl OverlayState {
     pub(crate) fn idle() -> Self {
-        Self { handle: None, locked: false, target: 0, jobs: Tracker::new() }
+        Self { handle: None, locked: false, target: 0, jobs: Tracker::new(), cards: Tracker::new() }
     }
 }
 
@@ -101,6 +104,10 @@ pub(crate) struct RecordingPill {
     transcribing: Option<Instant>,
     /// No model on disk: the pill shows a hint instead of bars.
     no_model: bool,
+    /// Expanded alert card (canceled / error) and when it started opening.
+    alert: Option<(Alert, Instant)>,
+    /// Pill width when the alert started, so the card grows out of it.
+    alert_from_w: Option<f32>,
     #[cfg(debug_assertions)]
     last_log: Instant,
 }
@@ -182,6 +189,8 @@ impl RecordingPill {
             closing_at: None,
             transcribing: None,
             no_model,
+            alert: None,
+            alert_from_w: None,
             #[cfg(debug_assertions)]
             last_log: now,
         }
@@ -239,6 +248,47 @@ const LOCK_SIZE: f32 = 9.;
 const NO_MODEL_W: f32 = 200.;
 const LOCK_GAP: f32 = 6.;
 const PILL_PAD_X: f32 = 12.;
+
+/// Alert card (canceled / error): the pill grows into it.
+const CARD_W: f32 = 196.;
+const CARD_H: f32 = 34.;
+const CARD_RADIUS: f32 = 12.;
+const CARD_EXPAND_MS: f32 = 280.;
+const CARD_ICON: f32 = 12.;
+const CARD_GAP: f32 = 7.;
+/// How long a card stays readable before the pill fades out.
+const CANCELED_HOLD_MS: u64 = 1400;
+const ERROR_HOLD_MS: u64 = 2400;
+const ERROR_RED: u32 = 0xf87171;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Alert {
+    error: bool,
+    text: &'static str,
+}
+
+impl Alert {
+    const CANCELED: Alert = Alert { error: false, text: "Canceled Transcription" };
+    const TRANSCRIPTION_ERROR: Alert = Alert { error: true, text: "Transcription Error" };
+    const MIC_ERROR: Alert = Alert { error: true, text: "Microphone Unavailable" };
+
+    fn hold_ms(self) -> u64 {
+        if self.error { ERROR_HOLD_MS } else { CANCELED_HOLD_MS }
+    }
+
+    fn icon(self) -> &'static str {
+        if self.error { "icons/alert.svg" } else { "icons/x.svg" }
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Expand progress 0..1 of an alert card `ms` after it started opening.
+fn card_progress(ms: f32) -> f32 {
+    ease_out(ms / CARD_EXPAND_MS)
+}
 
 /// cubic-bezier(0.23, 1, 0.32, 1): strong ease-out.
 fn ease_out(t: f32) -> f32 {
@@ -346,7 +396,10 @@ impl Render for RecordingPill {
             None => (enter, RISE * (1. - enter)),
         };
         let animating = enter < 1. || self.closing_at.is_some();
-        if self.meter.is_some() || self.transcribing.is_some() || animating {
+        let alert_ms = self.alert.map(|(_, at)| (now - at).as_secs_f32() * 1000.);
+        let k = alert_ms.map(card_progress);
+        let expanding = alert_ms.is_some_and(|ms| ms < CARD_EXPAND_MS + 40.);
+        if self.meter.is_some() || self.transcribing.is_some() || animating || expanding {
             window.request_animation_frame();
         }
 
@@ -360,12 +413,33 @@ impl Render for RecordingPill {
         let scale = window.scale_factor();
         let m = BarMetrics::new(scale);
         let lock_w = if self.locked { snap(LOCK_SIZE, scale) + snap(LOCK_GAP, scale) } else { 0. };
-        let pill_w = if self.no_model {
+        let rest_w = if self.no_model {
             snap(NO_MODEL_W, scale)
         } else {
             snap(PILL_PAD_X * 2. + m.width(scale) + lock_w, scale)
         };
-        let pill_h = snap(PILL_H, scale);
+        let rest_h = snap(PILL_H, scale);
+        if k.is_some() && self.alert_from_w.is_none() {
+            self.alert_from_w = Some(rest_w);
+        }
+        // Pill -> card: width and height grow, the capsule softens to a card.
+        let (pill_w, pill_h, radius) = match k {
+            Some(k) => {
+                let from = self.alert_from_w.unwrap_or(rest_w);
+                (
+                    snap(lerp(from, CARD_W, k), scale),
+                    snap(lerp(PILL_H, CARD_H, k), scale),
+                    lerp(rest_h / 2., CARD_RADIUS, k),
+                )
+            }
+            None => (rest_w, rest_h, rest_h / 2.),
+        };
+        let alert = self.alert.map(|(a, _)| a);
+        let border: gpui::Hsla = match (alert, k) {
+            (Some(a), Some(k)) if a.error => hsla(0.0, 0.72, 0.64, 0.14 + 0.36 * k),
+            _ => t.border_strong.into(),
+        };
+        let (no_model, bars) = (self.no_model, self.bars);
         let left = snap((OVERLAY_WIDTH - pill_w) / 2., scale);
         let top = snap((OVERLAY_HEIGHT - pill_h) / 2. + dy, scale);
 
@@ -373,12 +447,19 @@ impl Render for RecordingPill {
         // itself to the capsule (resting position, device pixels).
         #[cfg(target_os = "linux")]
         if self.shaped {
-            let rest_top = snap((OVERLAY_HEIGHT - pill_h) / 2., scale);
+            // Clip to the final card size while an alert is up.
+            let (cw, ch) = if k.is_some() {
+                (snap(CARD_W, scale), snap(CARD_H, scale))
+            } else {
+                (pill_w, pill_h)
+            };
+            let clip_left = snap((OVERLAY_WIDTH - cw) / 2., scale);
+            let rest_top = snap((OVERLAY_HEIGHT - ch) / 2., scale);
             let key = (
-                (left * scale).round() as i32,
+                (clip_left * scale).round() as i32,
                 (rest_top * scale).round() as i32,
-                (pill_w * scale).round() as i32,
-                (pill_h * scale).round() as i32,
+                (cw * scale).round() as i32,
+                (ch * scale).round() as i32,
             );
             if self.shape != Some(key) {
                 let b = window.bounds();
@@ -403,18 +484,18 @@ impl Render for RecordingPill {
                 .px(px(snap(PILL_PAD_X, scale)))
                 .gap(px(snap(LOCK_GAP, scale)))
                 // Full capsule: radius = height / 2.
-                .rounded(px(pill_h / 2.))
+                .rounded(px(radius))
                 .overflow_hidden()
                 .bg(t.bg)
                 .border_1()
-                .border_color(t.border_strong)
+                .border_color(border)
                 .shadow(vec![BoxShadow {
                     color: hsla(0.0, 0.0, 0.0, 0.28 * shown),
                     offset: point(px(0.), px(4.)),
                     blur_radius: px(16.),
                     spread_radius: px(0.),
                 }])
-                .when(self.locked, |el| {
+                .when(self.locked && k.is_none(), |el| {
                     el.child(
                         svg()
                             .path("icons/lock.svg")
@@ -423,7 +504,7 @@ impl Render for RecordingPill {
                             .text_color(cream),
                     )
                 })
-                .when(self.no_model, |el| {
+                .when(self.no_model && k.is_none(), |el| {
                     el.justify_center().child(
                         div()
                             .text_size(px(12.))
@@ -432,7 +513,52 @@ impl Render for RecordingPill {
                             .child("Download a model in Settings"),
                     )
                 })
-                .when(!self.no_model, |el| el.child(meter_bars(self.bars, cream, m, scale))),
+                .when(!self.no_model && k.is_none(), |el| el.child(meter_bars(self.bars, cream, m, scale)))
+                // Alert card: the bars fade out while the icon + text fade in.
+                .when_some(k.zip(alert), |el, (k, alert)| {
+                    let bars_alpha = (1. - k * 3.).max(0.);
+                    let text_alpha = ((k - 0.35) / 0.65).clamp(0., 1.);
+                    let accent = if alert.error { rgb(ERROR_RED) } else { cream };
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(0.))
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(bars_alpha)
+                            .when(!no_model && bars_alpha > 0., |l| l.child(meter_bars(bars, cream, m, scale))),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(0.))
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(snap(CARD_GAP, scale)))
+                            .opacity(text_alpha)
+                            .child(
+                                svg()
+                                    .path(alert.icon())
+                                    .size(px(snap(CARD_ICON, scale)))
+                                    .flex_none()
+                                    .text_color(accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(cream)
+                                    .whitespace_nowrap()
+                                    .child(alert.text),
+                            ),
+                    )
+                }),
         )
     }
 }
@@ -536,6 +662,7 @@ fn open_overlay(cx: &mut App, locked: bool) {
     if cx.global::<OverlayState>().handle.is_some() {
         return;
     }
+    dismiss_cards(cx);
     // Remember where the text should go before any Hush window appears.
     cx.global_mut::<OverlayState>().target = paste::foreground();
 
@@ -645,14 +772,43 @@ pub(crate) fn cancel_active(cx: &mut App) -> bool {
     }
     crate::crashlog::debug(&format!("pill: canceled ({} window(s))", windows.len()));
     for handle in windows {
-        let _ = handle.update(cx, |pill, _, _| {
+        show_alert(cx, handle, Alert::CANCELED);
+    }
+    true
+}
+
+/// Turn a pill window into an expanded alert card, hold it, then fade it out.
+fn show_alert(cx: &mut App, handle: WindowHandle<RecordingPill>, alert: Alert) {
+    let shown = handle
+        .update(cx, |pill, _, cx| {
             // Dropping the meter stops the mic and discards the audio.
             pill.meter = None;
             pill.transcribing = None;
+            pill.alert = Some((alert, Instant::now()));
+            cx.notify();
+        })
+        .is_ok();
+    if !shown {
+        return;
+    }
+    let id = cx.global_mut::<OverlayState>().cards.start(handle.clone());
+    cx.spawn(async move |cx| {
+        Timer::after(Duration::from_millis(alert.hold_ms())).await;
+        let _ = cx.update(|cx| {
+            // Already dismissed by a new recording: nothing left to close.
+            if let Some(handle) = cx.global_mut::<OverlayState>().cards.finish(id) {
+                close_pill(cx, handle);
+            }
         });
+    })
+    .detach();
+}
+
+/// A new recording takes over: any alert card still up is closed right away.
+fn dismiss_cards(cx: &mut App) {
+    for handle in cx.global_mut::<OverlayState>().cards.drain() {
         close_pill(cx, handle);
     }
-    true
 }
 
 pub(crate) fn overlay_visible_unlocked(cx: &App) -> bool {
@@ -687,9 +843,15 @@ fn force_hide_overlay(cx: &mut App) {
         .flatten();
     let p = prefs(cx).clone();
     let model = engine::resolve(&p.model, p.custom_model.as_deref());
+    // A model but no audio at all: the mic never opened (missing or blocked).
+    let mic_failed = captured.is_none() && model.is_some();
     let (Some((samples, rate)), Some(model)) = (captured, model) else {
-        crate::crashlog::debug("pill: closed (no audio or no model)");
-        close_pill(cx, handle);
+        crate::crashlog::debug(&format!("pill: closed (no audio or no model, mic_failed={mic_failed})"));
+        if mic_failed {
+            show_alert(cx, handle, Alert::MIC_ERROR);
+        } else {
+            close_pill(cx, handle);
+        }
         return;
     };
     // A tap shorter than ~0.3 s has no speech; don't spin up Whisper for it.
@@ -734,7 +896,10 @@ fn force_hide_overlay(cx: &mut App) {
                 crate::crashlog::debug("transcribe: canceled, result dropped");
                 return;
             }
-            close_pill(cx, handle);
+            match &result {
+                Err(_) => show_alert(cx, handle, Alert::TRANSCRIPTION_ERROR),
+                _ => close_pill(cx, handle),
+            }
             match result {
                 Ok(Some(out)) => {
                     paste::deliver(cx, &out.text, p.paste, target);
@@ -922,7 +1087,10 @@ fn overlay_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OVERLAY_HEIGHT, OVERLAY_WIDTH, LevelMeter, Tracker, overlay_bounds_for};
+    use super::{
+        Alert, CARD_EXPAND_MS, LevelMeter, OVERLAY_HEIGHT, OVERLAY_WIDTH, Tracker, card_progress,
+        overlay_bounds_for,
+    };
     use crate::prefs::OverlayPosition;
     use gpui::{Bounds, point, px, size};
 
@@ -959,6 +1127,22 @@ mod tests {
             last = m.update(-40., dt);
         }
         assert_eq!(last, 0., "steady fan noise must be absorbed into the floor");
+    }
+
+    #[test]
+    fn alert_card_opens_smoothly_and_holds_long_enough_to_read() {
+        assert!(card_progress(0.) < 1e-4);
+        assert!((card_progress(CARD_EXPAND_MS) - 1.).abs() < 1e-3);
+        let mut last = 0.;
+        for ms in (0..=CARD_EXPAND_MS as u32).step_by(10) {
+            let p = card_progress(ms as f32);
+            assert!(p >= last, "expand never goes backwards");
+            last = p;
+        }
+        assert!((1200..=1500).contains(&Alert::CANCELED.hold_ms()));
+        assert!(Alert::TRANSCRIPTION_ERROR.hold_ms() > Alert::CANCELED.hold_ms());
+        assert_eq!(Alert::CANCELED.text, "Canceled Transcription");
+        assert!(Alert::MIC_ERROR.error && !Alert::CANCELED.error);
     }
 
     #[test]
