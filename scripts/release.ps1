@@ -7,9 +7,11 @@
   .\scripts\release.ps1 -Version 0.2.0  # bump Cargo.toml, commit, then release
   .\scripts\release.ps1 -Draft          # create the GitHub release as a draft
 
-  Steps: (bump) -> cargo build --release (MSVC env) -> Inno Setup installer
+  Steps: (bump) -> cargo build --release (MSVC env) -> Hush-Setup-X.Y.Z.exe
   -> commit + tag vX.Y.Z -> push -> gh release create with the installer.
-  Needs: Visual Studio 2022 C++ tools, LLVM, CMake, Vulkan SDK, Inno Setup 6, gh (logged in).
+  The installer is Hush itself (src/installer.rs): the release exe copied as
+  Hush-Setup-X.Y.Z.exe shows Hush's own install wizard when run under that name.
+  Needs: Visual Studio 2022 C++ tools, LLVM, CMake, Vulkan SDK, gh (logged in).
 #>
 param(
     [string]$Version,
@@ -26,14 +28,8 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 if (-not (Test-Path $vcvars)) { Fail "vcvars64.bat not found (install VS 2022 C++ tools)" }
-$iscc = @(
-    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $env:VULKAN_SDK) { $env:VULKAN_SDK = [Environment]::GetEnvironmentVariable('VULKAN_SDK', 'Machine') }
 if (-not $env:VULKAN_SDK -or -not (Test-Path $env:VULKAN_SDK)) { Fail "Vulkan SDK not found (winget install KhronosGroup.VulkanSDK)" }
-if (-not $iscc) { Fail "Inno Setup 6 not found (winget install JRSoftware.InnoSetup)" }
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Fail "gh not found (winget install GitHub.cli)" }
 gh auth status *> $null
 if ($LASTEXITCODE -ne 0) { Fail "gh is not logged in (run: gh auth login)" }
@@ -65,9 +61,13 @@ $env:CARGO_TARGET_DIR = 'C:\ht'
 cmd /c "`"$vcvars`" >nul && cargo build --release"
 if ($LASTEXITCODE -ne 0) { Fail "cargo build --release failed" }
 
-& $iscc "/DAppVersion=$Version" "/DExeDir=$env:CARGO_TARGET_DIR\release" installer\hush.iss
-if ($LASTEXITCODE -ne 0) { Fail "installer build failed" }
-$setup = Join-Path $root "installer\Output\Hush-Setup-$Version.exe"
+# The setup is the app itself under a Hush-Setup-* name (see src/installer.rs).
+$built = Join-Path $env:CARGO_TARGET_DIR 'release\hush-voice.exe'
+if (-not (Test-Path $built)) { Fail "release build not found at $built" }
+$outDir = Join-Path $root 'installer\Output'
+New-Item -ItemType Directory -Force $outDir | Out-Null
+$setup = Join-Path $outDir "Hush-Setup-$Version.exe"
+Copy-Item $built $setup -Force
 if (-not (Test-Path $setup)) { Fail "installer not found at $setup" }
 
 # --- tag + publish -------------------------------------------------------------
