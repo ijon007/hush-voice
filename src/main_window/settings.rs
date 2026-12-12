@@ -302,11 +302,11 @@ impl MainWindow {
                     setting_row(
                         t,
                         "Overlay position",
-                        "Where the recording pill appears on screen",
+                        "Where the recording pill appears: bottom or top centered, or left or right at mid-screen",
                         segmented(
                             t,
                             "overlay-pos",
-                            &[(OverlayPosition::Bottom, "Bottom"), (OverlayPosition::Top, "Top")],
+                            &OverlayPosition::ALL.map(|pos| (pos, pos.label())),
                             p.overlay_position,
                             move |pos, _, cx| {
                                 update_prefs(cx, |p| p.overlay_position = pos);

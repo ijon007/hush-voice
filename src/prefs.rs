@@ -6,10 +6,59 @@ use gpui::{App, Global};
 use crate::chord::{Chord, DEFAULT_HOLD, DEFAULT_TOGGLE};
 use crate::theme::app_dir;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where the recording pill sits: horizontal at mid-bottom or mid-top, or a
+/// vertical capsule at mid-left or mid-right of the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OverlayPosition {
+    #[default]
     Bottom,
     Top,
+    Left,
+    Right,
+}
+
+impl OverlayPosition {
+    pub(crate) const ALL: [OverlayPosition; 4] = [
+        OverlayPosition::Bottom,
+        OverlayPosition::Top,
+        OverlayPosition::Left,
+        OverlayPosition::Right,
+    ];
+
+    /// Left/Right: a vertical capsule instead of a horizontal one.
+    pub(crate) fn is_vertical(self) -> bool {
+        matches!(self, OverlayPosition::Left | OverlayPosition::Right)
+    }
+
+    /// Name shown in Settings.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            OverlayPosition::Bottom => "Bottom",
+            OverlayPosition::Top => "Top",
+            OverlayPosition::Left => "Left",
+            OverlayPosition::Right => "Right",
+        }
+    }
+
+    /// Value stored in the settings file.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            OverlayPosition::Bottom => "bottom",
+            OverlayPosition::Top => "top",
+            OverlayPosition::Left => "left",
+            OverlayPosition::Right => "right",
+        }
+    }
+
+    /// Anything unknown falls back to the original bottom position.
+    pub(crate) fn from_key(value: &str) -> Self {
+        match value {
+            "top" => OverlayPosition::Top,
+            "left" => OverlayPosition::Left,
+            "right" => OverlayPosition::Right,
+            _ => OverlayPosition::Bottom,
+        }
+    }
 }
 
 /// How dictated text is cleaned up before it is inserted.
@@ -69,7 +118,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             sound_cues: true,
-            overlay_position: OverlayPosition::Bottom,
+            overlay_position: OverlayPosition::default(),
             mic: None,
             model: "balanced".into(),
             style: Style::Formal,
@@ -141,10 +190,7 @@ fn parse(raw: &str, first_run_model: impl FnOnce() -> &'static str) -> Prefs {
         let value = value.trim();
         match key.trim() {
             "sound_cues" => p.sound_cues = value == "true",
-            "overlay_position" => {
-                p.overlay_position =
-                    if value == "top" { OverlayPosition::Top } else { OverlayPosition::Bottom }
-            }
+            "overlay_position" => p.overlay_position = OverlayPosition::from_key(value),
             "mic" => p.mic = (!value.is_empty()).then(|| value.to_string()),
             "model" if !value.is_empty() => p.model = value.to_string(),
             "custom_model" => p.custom_model = (!value.is_empty()).then(|| value.to_string()),
@@ -202,10 +248,7 @@ fn serialize(p: &Prefs) -> String {
     format!(
         "sound_cues={}\noverlay_position={}\nmic={}\nmodel={}\nstyle={}\ncustom_model={}\nlanguage={}\npaste={}\nkeep_history={}\nminimize_to_tray={}\nstart_minimized={}\nhold_shortcut={}\ntoggle_shortcut={}\n",
         p.sound_cues,
-        match p.overlay_position {
-            OverlayPosition::Bottom => "bottom",
-            OverlayPosition::Top => "top",
-        },
+        p.overlay_position.key(),
         p.mic.as_deref().unwrap_or(""),
         p.model,
         match p.style {
@@ -368,6 +411,41 @@ mod tests {
         assert!(!parse(&text, || "balanced").start_minimized);
         p.start_minimized = true;
         assert!(parse(&serialize(&p), || "balanced").start_minimized);
+    }
+
+    #[test]
+    fn overlay_position_defaults_to_bottom() {
+        assert_eq!(Prefs::default().overlay_position, OverlayPosition::Bottom);
+        assert_eq!(OverlayPosition::default(), OverlayPosition::Bottom);
+        // Old settings files without the key keep the current look.
+        assert_eq!(parse("model=fast\n", || "balanced").overlay_position, OverlayPosition::Bottom);
+    }
+
+    #[test]
+    fn overlay_position_round_trips_through_the_settings_file() {
+        for pos in OverlayPosition::ALL {
+            let mut p = Prefs::default();
+            p.overlay_position = pos;
+            let text = serialize(&p);
+            assert!(text.contains(&format!("overlay_position={}\n", pos.key())));
+            assert_eq!(parse(&text, || "balanced").overlay_position, pos);
+            assert_eq!(OverlayPosition::from_key(pos.key()), pos);
+        }
+    }
+
+    #[test]
+    fn overlay_position_keys_are_distinct_and_unknown_values_fall_back() {
+        let keys: Vec<_> = OverlayPosition::ALL.iter().map(|p| p.key()).collect();
+        assert_eq!(keys, ["bottom", "top", "left", "right"]);
+        let labels: Vec<_> = OverlayPosition::ALL.iter().map(|p| p.label()).collect();
+        assert_eq!(labels, ["Bottom", "Top", "Left", "Right"]);
+        assert_eq!(parse("overlay_position=top\n", || "balanced").overlay_position, OverlayPosition::Top);
+        for junk in ["", "middle", "LEFT", "diagonal"] {
+            let p = parse(&format!("overlay_position={junk}\n"), || "balanced");
+            assert_eq!(p.overlay_position, OverlayPosition::Bottom, "{junk:?}");
+        }
+        assert!(OverlayPosition::Left.is_vertical() && OverlayPosition::Right.is_vertical());
+        assert!(!OverlayPosition::Bottom.is_vertical() && !OverlayPosition::Top.is_vertical());
     }
 
     #[test]

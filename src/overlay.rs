@@ -21,6 +21,14 @@ pub(crate) const PERSIST_OVERLAY: bool = false;
 /// Window includes padding so the pill’s soft shadow isn’t clipped by the region.
 const OVERLAY_WIDTH: f32 = 224.;
 const OVERLAY_HEIGHT: f32 = 48.;
+/// Window height at the left/right edges: fits the tallest vertical capsule
+/// (lock + bars) and the alert card, plus shadow room.
+const OVERLAY_VERT_HEIGHT: f32 = 96.;
+/// Window room around the pill on its screen-edge side, for the soft shadow
+/// (and half of what the alert card leaves free: (224 - 196) / 2).
+const SHADOW_PAD_X: f32 = 14.;
+/// Gap between the screen edge and a left/right pill.
+const OVERLAY_SIDE_MARGIN: f32 = 18.;
 /// Pill height (whole px; ~22% shorter than the old 36px).
 const PILL_H: f32 = 28.;
 const OVERLAY_BOTTOM_MARGIN: f32 = 48.;
@@ -106,8 +114,10 @@ pub(crate) struct RecordingPill {
     no_model: bool,
     /// Expanded alert card (canceled / error) and when it started opening.
     alert: Option<(Alert, Instant)>,
-    /// Pill width when the alert started, so the card grows out of it.
-    alert_from_w: Option<f32>,
+    /// Pill size (w, h) when the alert started, so the card grows out of it.
+    alert_from: Option<(f32, f32)>,
+    /// Screen position this pill was opened for (fixes its layout and window).
+    position: OverlayPosition,
     #[cfg(debug_assertions)]
     last_log: Instant,
 }
@@ -172,7 +182,7 @@ impl LevelMeter {
 }
 
 impl RecordingPill {
-    fn new(locked: bool, mic: Option<String>, no_model: bool) -> Self {
+    fn new(locked: bool, mic: Option<String>, no_model: bool, position: OverlayPosition) -> Self {
         let now = Instant::now();
         Self {
             shaped: false,
@@ -190,7 +200,8 @@ impl RecordingPill {
             transcribing: None,
             no_model,
             alert: None,
-            alert_from_w: None,
+            alert_from: None,
+            position,
             #[cfg(debug_assertions)]
             last_log: now,
         }
@@ -309,6 +320,59 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     bez(y1, y2, (lo + hi) / 2.)
 }
 
+/// Overlay window size (logical px). Wide and short at the top/bottom; at the
+/// left/right edges tall enough for a vertical capsule, still wide enough for
+/// the alert card to expand inward.
+fn window_size(pos: OverlayPosition) -> (f32, f32) {
+    if pos.is_vertical() {
+        (OVERLAY_WIDTH, OVERLAY_VERT_HEIGHT)
+    } else {
+        (OVERLAY_WIDTH, OVERLAY_HEIGHT)
+    }
+}
+
+/// Top-left of a pill (or card) of size `pill` inside the overlay window.
+/// Top/bottom: centered. Left: its left edge is fixed, so growth goes right
+/// (into the screen). Right: its right edge is fixed, growth goes left. The
+/// pill is always centered on the window's other axis.
+fn pill_origin(pos: OverlayPosition, win: (f32, f32), pill: (f32, f32)) -> (f32, f32) {
+    let y = (win.1 - pill.1) / 2.;
+    match pos {
+        OverlayPosition::Bottom | OverlayPosition::Top => ((win.0 - pill.0) / 2., y),
+        OverlayPosition::Left => (SHADOW_PAD_X, y),
+        OverlayPosition::Right => (win.0 - SHADOW_PAD_X - pill.0, y),
+    }
+}
+
+/// Unit direction toward the screen edge the pill sits on: it slides in from
+/// there and drops back out toward it.
+fn away(pos: OverlayPosition) -> (f32, f32) {
+    match pos {
+        OverlayPosition::Bottom => (0., 1.),
+        OverlayPosition::Top => (0., -1.),
+        OverlayPosition::Left => (-1., 0.),
+        OverlayPosition::Right => (1., 0.),
+    }
+}
+
+/// Resting pill size (w, h): a horizontal capsule at the top/bottom, the same
+/// capsule turned upright at the sides. `bars` is the bar group length and
+/// `extra` the lock glyph + gap (0 when unlocked). No model: a wide hint pill.
+fn rest_size(pos: OverlayPosition, no_model: bool, bars: f32, extra: f32, scale: f32) -> (f32, f32) {
+    if no_model {
+        (snap(NO_MODEL_W, scale), snap(PILL_H, scale))
+    } else if pos.is_vertical() {
+        (snap(PILL_H, scale), snap(PILL_PAD_X * 2. + bars + extra, scale))
+    } else {
+        (snap(PILL_PAD_X * 2. + bars + extra, scale), snap(PILL_H, scale))
+    }
+}
+
+/// Size of the pill `k` (0..1) of the way into the alert card, grown from `from`.
+fn grow_to_card(from: (f32, f32), k: f32, scale: f32) -> (f32, f32) {
+    (snap(lerp(from.0, CARD_W, k), scale), snap(lerp(from.1, CARD_H, k), scale))
+}
+
 /// Round a logical length to whole device pixels.
 fn snap(v: f32, scale: f32) -> f32 {
     (v * scale).round() / scale
@@ -343,31 +407,47 @@ impl BarMetrics {
     }
 }
 
-/// Voice meter painted as device-pixel-snapped capsules.
-fn meter_bars(bars: [f32; BAR_COUNT], color: gpui::Rgba, m: BarMetrics, scale: f32) -> impl IntoElement {
-    canvas(
+/// Voice meter painted as device-pixel-snapped capsules. `vertical`: bars are
+/// stacked top to bottom and grow sideways from the middle (for the
+/// left/right pill) instead of side by side growing up and down.
+fn meter_bars(
+    bars: [f32; BAR_COUNT],
+    color: gpui::Rgba,
+    m: BarMetrics,
+    scale: f32,
+    vertical: bool,
+) -> impl IntoElement {
+    let meter = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let to_dev = |p: Pixels| (p / px(1.)) * scale;
             let x0 = to_dev(bounds.origin.x).round();
+            let y0 = to_dev(bounds.origin.y).round();
+            let cx = (to_dev(bounds.origin.x) + to_dev(bounds.size.width) / 2.).round();
             let cy = (to_dev(bounds.origin.y) + to_dev(bounds.size.height) / 2.).round();
             for (i, v) in bars.iter().enumerate() {
-                let h_dev = ((m.min + (m.max - m.min) * v) / 2.).round() * 2.;
-                let x = x0 + i as f32 * (m.w + m.gap);
-                let y = cy - h_dev / 2.;
+                let len = ((m.min + (m.max - m.min) * v) / 2.).round() * 2.;
+                let step = i as f32 * (m.w + m.gap);
+                let (x, y, w, h) = if vertical {
+                    (cx - len / 2., y0 + step, len, m.w)
+                } else {
+                    (x0 + step, cy - len / 2., m.w, len)
+                };
                 let r = Bounds {
                     origin: point(px(x / scale), px(y / scale)),
-                    size: size(px(m.w / scale), px(h_dev / scale)),
+                    size: size(px(w / scale), px(h / scale)),
                 };
                 window.paint_quad(
                     fill(r, color).corner_radii(Corners::all(px(m.w / scale / 2.))),
                 );
             }
         },
-    )
-    .w(px(m.width(scale)))
-    .h(px(m.max / scale))
-    .flex_none()
+    );
+    if vertical {
+        meter.w(px(m.max / scale)).h(px(m.width(scale))).flex_none()
+    } else {
+        meter.w(px(m.width(scale))).h(px(m.max / scale)).flex_none()
+    }
 }
 
 impl Render for RecordingPill {
@@ -387,7 +467,7 @@ impl Render for RecordingPill {
         }
         // Entrance / exit progress (1 = fully shown).
         let enter = ease_out((now - self.opened_at).as_secs_f32() * 1000. / ENTER_MS);
-        let (shown, dy) = match self.closing_at {
+        let (shown, slide) = match self.closing_at {
             Some(t0) => {
                 let k = ease_out((now - t0).as_secs_f32() * 1000. / EXIT_MS);
                 let base = enter;
@@ -411,28 +491,25 @@ impl Render for RecordingPill {
         }
 
         let scale = window.scale_factor();
+        let pos = self.position;
+        let win = window_size(pos);
+        // Left/right: a vertical capsule (bars stacked); no-model hint stays wide.
+        let stacked = pos.is_vertical() && !self.no_model;
         let m = BarMetrics::new(scale);
-        let lock_w = if self.locked { snap(LOCK_SIZE, scale) + snap(LOCK_GAP, scale) } else { 0. };
-        let rest_w = if self.no_model {
-            snap(NO_MODEL_W, scale)
-        } else {
-            snap(PILL_PAD_X * 2. + m.width(scale) + lock_w, scale)
-        };
-        let rest_h = snap(PILL_H, scale);
-        if k.is_some() && self.alert_from_w.is_none() {
-            self.alert_from_w = Some(rest_w);
+        let lock_len = if self.locked { snap(LOCK_SIZE, scale) + snap(LOCK_GAP, scale) } else { 0. };
+        let rest = rest_size(pos, self.no_model, m.width(scale), lock_len, scale);
+        if k.is_some() && self.alert_from.is_none() {
+            self.alert_from = Some(rest);
         }
         // Pill -> card: width and height grow, the capsule softens to a card.
+        // It grows from the screen-edge side (see `pill_origin`), into the screen.
         let (pill_w, pill_h, radius) = match k {
             Some(k) => {
-                let from = self.alert_from_w.unwrap_or(rest_w);
-                (
-                    snap(lerp(from, CARD_W, k), scale),
-                    snap(lerp(PILL_H, CARD_H, k), scale),
-                    lerp(rest_h / 2., CARD_RADIUS, k),
-                )
+                let from = self.alert_from.unwrap_or(rest);
+                let (w, h) = grow_to_card(from, k, scale);
+                (w, h, lerp(from.0.min(from.1) / 2., CARD_RADIUS, k))
             }
-            None => (rest_w, rest_h, rest_h / 2.),
+            None => (rest.0, rest.1, rest.0.min(rest.1) / 2.),
         };
         let alert = self.alert.map(|(a, _)| a);
         let border: gpui::Hsla = match (alert, k) {
@@ -440,8 +517,10 @@ impl Render for RecordingPill {
             _ => t.border_strong.into(),
         };
         let (no_model, bars) = (self.no_model, self.bars);
-        let left = snap((OVERLAY_WIDTH - pill_w) / 2., scale);
-        let top = snap((OVERLAY_HEIGHT - pill_h) / 2. + dy, scale);
+        let (ox, oy) = pill_origin(pos, win, (pill_w, pill_h));
+        let (ax, ay) = away(pos);
+        let left = snap(ox + ax * slide, scale);
+        let top = snap(oy + ay * slide, scale);
 
         // No compositor: transparency shows as a box, so clip the X window
         // itself to the capsule (resting position, device pixels).
@@ -453,8 +532,8 @@ impl Render for RecordingPill {
             } else {
                 (pill_w, pill_h)
             };
-            let clip_left = snap((OVERLAY_WIDTH - cw) / 2., scale);
-            let rest_top = snap((OVERLAY_HEIGHT - ch) / 2., scale);
+            let (clip_x, clip_y) = pill_origin(pos, win, (cw, ch));
+            let (clip_left, rest_top) = (snap(clip_x, scale), snap(clip_y, scale));
             let key = (
                 (clip_left * scale).round() as i32,
                 (rest_top * scale).round() as i32,
@@ -481,7 +560,8 @@ impl Render for RecordingPill {
                 .opacity(shown)
                 .flex()
                 .items_center()
-                .px(px(snap(PILL_PAD_X, scale)))
+                .when(stacked, |el| el.flex_col().py(px(snap(PILL_PAD_X, scale))))
+                .when(!stacked, |el| el.px(px(snap(PILL_PAD_X, scale))))
                 .gap(px(snap(LOCK_GAP, scale)))
                 // Full capsule: radius = height / 2.
                 .rounded(px(radius))
@@ -513,7 +593,7 @@ impl Render for RecordingPill {
                             .child("Download a model in Settings"),
                     )
                 })
-                .when(!self.no_model && k.is_none(), |el| el.child(meter_bars(self.bars, cream, m, scale)))
+                .when(!self.no_model && k.is_none(), |el| el.child(meter_bars(self.bars, cream, m, scale, stacked)))
                 // Alert card: the bars fade out while the icon + text fade in.
                 .when_some(k.zip(alert), |el, (k, alert)| {
                     let bars_alpha = (1. - k * 3.).max(0.);
@@ -529,7 +609,7 @@ impl Render for RecordingPill {
                             .items_center()
                             .justify_center()
                             .opacity(bars_alpha)
-                            .when(!no_model && bars_alpha > 0., |l| l.child(meter_bars(bars, cream, m, scale))),
+                            .when(!no_model && bars_alpha > 0., |l| l.child(meter_bars(bars, cream, m, scale, stacked))),
                     )
                     .child(
                         div()
@@ -587,22 +667,32 @@ fn overlay_display(cx: &App) -> Option<std::rc::Rc<dyn gpui::PlatformDisplay>> {
     cx.primary_display()
 }
 
+/// Overlay window bounds on `screen`: centered along the bottom or top edge,
+/// or centered vertically against the left or right edge.
 fn overlay_bounds_for(screen: Bounds<gpui::Pixels>, pos: OverlayPosition) -> Bounds<gpui::Pixels> {
-    let pill = size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT));
+    let (w, h) = window_size(pos);
+    let win = size(px(w), px(h));
     // Snap to a 4px grid: whole device pixels at 100/125/150/175/200%.
     let grid = |v: Pixels| px(((v / px(1.)) / 4.).round() * 4.);
-    Bounds {
-        origin: point(
-            grid(screen.origin.x + (screen.size.width - pill.width) / 2.),
-            grid(match pos {
-                OverlayPosition::Bottom => {
-                    screen.origin.y + screen.size.height - pill.height - px(OVERLAY_BOTTOM_MARGIN)
-                }
-                OverlayPosition::Top => screen.origin.y + px(OVERLAY_TOP_MARGIN),
-            }),
+    let center_x = screen.origin.x + (screen.size.width - win.width) / 2.;
+    let center_y = screen.origin.y + (screen.size.height - win.height) / 2.;
+    let (x, y) = match pos {
+        OverlayPosition::Bottom => (
+            center_x,
+            screen.origin.y + screen.size.height - win.height - px(OVERLAY_BOTTOM_MARGIN),
         ),
-        size: pill,
-    }
+        OverlayPosition::Top => (center_x, screen.origin.y + px(OVERLAY_TOP_MARGIN)),
+        // The pill sits SHADOW_PAD_X inside its window: the window overhangs the
+        // pill's margin by that much.
+        OverlayPosition::Left => {
+            (screen.origin.x + px(OVERLAY_SIDE_MARGIN - SHADOW_PAD_X), center_y)
+        }
+        OverlayPosition::Right => (
+            screen.origin.x + screen.size.width - win.width - px(OVERLAY_SIDE_MARGIN - SHADOW_PAD_X),
+            center_y,
+        ),
+    };
+    Bounds { origin: point(grid(x), grid(y)), size: win }
 }
 
 /// Index in `EnumDisplayMonitors` order, same as GPUI's `DisplayId`.
@@ -667,11 +757,14 @@ fn open_overlay(cx: &mut App, locked: bool) {
     cx.global_mut::<OverlayState>().target = paste::foreground();
 
     let display = overlay_display(cx);
+    // Read on every open, so a changed setting applies to the next recording.
+    let position = prefs(cx).overlay_position;
     let bounds = display
         .as_ref()
-        .map(|d| overlay_bounds_for(d.bounds(), prefs(cx).overlay_position))
+        .map(|d| overlay_bounds_for(d.bounds(), position))
         .unwrap_or_else(|| {
-            Bounds::centered(None, size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT)), cx)
+            let (w, h) = window_size(position);
+            Bounds::centered(None, size(px(w), px(h)), cx)
         });
     #[cfg(target_os = "linux")]
     if let Ok(mut t) = LINUX_TARGET.lock() {
@@ -709,7 +802,7 @@ fn open_overlay(cx: &mut App, locked: bool) {
             },
             |window, cx| {
                 apply_overlay_dwm(window);
-                cx.new(|_| RecordingPill::new(locked, mic, no_model))
+                cx.new(|_| RecordingPill::new(locked, mic, no_model, position))
             },
         )
         .ok();
@@ -1092,8 +1185,10 @@ fn overlay_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Alert, CARD_EXPAND_MS, LevelMeter, OVERLAY_HEIGHT, OVERLAY_WIDTH, Tracker, card_progress,
-        overlay_bounds_for,
+        Alert, BAR_COUNT, BarMetrics, CARD_EXPAND_MS, CARD_H, CARD_W, LOCK_GAP, LOCK_SIZE, LevelMeter,
+        OVERLAY_HEIGHT, OVERLAY_SIDE_MARGIN, OVERLAY_VERT_HEIGHT, OVERLAY_WIDTH, PILL_H, PILL_PAD_X,
+        RISE, Tracker, away, card_progress, grow_to_card, overlay_bounds_for, pill_origin, rest_size,
+        window_size,
     };
     use crate::prefs::OverlayPosition;
     use gpui::{Bounds, point, px, size};
@@ -1178,5 +1273,220 @@ mod tests {
             f32::from(bounds.origin.x)
         );
         assert!(bounds.origin.x < px(1920. + 1920. - OVERLAY_WIDTH));
+    }
+
+    const SCREENS: [(f32, f32, f32, f32); 5] = [
+        (0., 0., 1920., 1080.),
+        (1920., 0., 2560., 1440.),
+        (-1920., 0., 1920., 1080.),
+        (0., 0., 1366., 768.),
+        (0., -1080., 1280., 1024.),
+    ];
+    const SCALES: [f32; 5] = [1., 1.25, 1.5, 1.75, 2.];
+    /// (x, y, w, h) in logical px.
+    type R = (f32, f32, f32, f32);
+
+    fn screen(s: R) -> Bounds<gpui::Pixels> {
+        Bounds { origin: point(px(s.0), px(s.1)), size: size(px(s.2), px(s.3)) }
+    }
+
+    fn window(s: R, pos: OverlayPosition) -> R {
+        let b = overlay_bounds_for(screen(s), pos);
+        (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height))
+    }
+
+    /// Pill (or card) of `pill` size in screen coordinates.
+    fn on_screen(s: R, pos: OverlayPosition, pill: (f32, f32)) -> R {
+        let w = window(s, pos);
+        let (ox, oy) = pill_origin(pos, (w.2, w.3), pill);
+        (w.0 + ox, w.1 + oy, pill.0, pill.1)
+    }
+
+    fn inside(inner: R, outer: R) -> bool {
+        inner.0 >= outer.0
+            && inner.1 >= outer.1
+            && inner.0 + inner.2 <= outer.0 + outer.2
+            && inner.1 + inner.3 <= outer.1 + outer.3
+    }
+
+    fn rest(pos: OverlayPosition, locked: bool, scale: f32) -> (f32, f32) {
+        let m = BarMetrics::new(scale);
+        let lock = if locked { LOCK_SIZE + LOCK_GAP } else { 0. };
+        rest_size(pos, false, m.width(scale), lock, scale)
+    }
+
+    #[test]
+    fn window_size_depends_on_orientation() {
+        assert_eq!(window_size(OverlayPosition::Bottom), (OVERLAY_WIDTH, OVERLAY_HEIGHT));
+        assert_eq!(window_size(OverlayPosition::Top), (OVERLAY_WIDTH, OVERLAY_HEIGHT));
+        assert_eq!(window_size(OverlayPosition::Left), (OVERLAY_WIDTH, OVERLAY_VERT_HEIGHT));
+        assert_eq!(window_size(OverlayPosition::Right), (OVERLAY_WIDTH, OVERLAY_VERT_HEIGHT));
+    }
+
+    #[test]
+    fn bottom_keeps_its_original_spot() {
+        let w = window((0., 0., 1920., 1080.), OverlayPosition::Bottom);
+        assert_eq!(w, (848., 984., 224., 48.), "same window as before the position feature");
+    }
+
+    #[test]
+    fn vertical_pill_is_the_horizontal_one_turned_upright() {
+        for scale in SCALES {
+            for locked in [false, true] {
+                let h = rest(OverlayPosition::Bottom, locked, scale);
+                for pos in [OverlayPosition::Left, OverlayPosition::Right] {
+                    let v = rest(pos, locked, scale);
+                    assert_eq!(v, (h.1, h.0), "scale {scale} locked {locked}");
+                    assert!(v.0 < v.1, "taller than wide");
+                }
+            }
+        }
+        let bar_len = BAR_COUNT as f32 * 2. + (BAR_COUNT as f32 - 1.) * 3.;
+        let v = rest(OverlayPosition::Left, false, 1.);
+        assert_eq!(v, (PILL_H, PILL_PAD_X * 2. + bar_len));
+    }
+
+    #[test]
+    fn every_position_keeps_pill_and_card_on_screen_with_margin() {
+        for s in SCREENS {
+            let full = s;
+            for pos in OverlayPosition::ALL {
+                let w = window(s, pos);
+                assert!(inside(w, full), "window {w:?} off {s:?} for {pos:?}");
+                for scale in SCALES {
+                    for locked in [false, true] {
+                        let from = rest(pos, locked, scale);
+                        // Resting pill, a few frames into the alert, and the full card.
+                        let mut shapes = vec![from];
+                        for k in [0.1, 0.25, 0.5, 0.75, 1.] {
+                            shapes.push(grow_to_card(from, k, scale));
+                        }
+                        for shape in shapes {
+                            let p = on_screen(s, pos, shape);
+                            assert!(inside(p, w), "{pos:?} {shape:?} leaves its window {w:?}");
+                            // At least the side margin from every screen edge (minus 4px grid).
+                            let m = OVERLAY_SIDE_MARGIN - 4.;
+                            let safe = (s.0 + m, s.1 + m, s.2 - 2. * m, s.3 - 2. * m);
+                            assert!(inside(p, safe), "{pos:?} {shape:?} too close to an edge of {s:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pills_sit_mid_edge() {
+        for s in SCREENS {
+            let (cx, cy) = (s.0 + s.2 / 2., s.1 + s.3 / 2.);
+            for pos in OverlayPosition::ALL {
+                let p = on_screen(s, pos, rest(pos, false, 1.));
+                let (pcx, pcy) = (p.0 + p.2 / 2., p.1 + p.3 / 2.);
+                match pos {
+                    OverlayPosition::Bottom => {
+                        assert!((pcx - cx).abs() <= 2., "centered horizontally");
+                        assert!(p.1 > cy, "in the lower half");
+                        assert!((s.1 + s.3 - (p.1 + p.3) - 58.).abs() <= 2., "48 margin + 10 pad");
+                    }
+                    OverlayPosition::Top => {
+                        assert!((pcx - cx).abs() <= 2., "centered horizontally");
+                        assert!(p.1 + p.3 < cy, "in the upper half");
+                        assert!((p.1 - s.1 - 34.).abs() <= 2., "24 margin + 10 pad");
+                    }
+                    OverlayPosition::Left => {
+                        assert!((pcy - cy).abs() <= 2., "centered vertically");
+                        assert!((p.0 - s.0 - OVERLAY_SIDE_MARGIN).abs() <= 2., "left gap {}", p.0 - s.0);
+                    }
+                    OverlayPosition::Right => {
+                        assert!((pcy - cy).abs() <= 2., "centered vertically");
+                        let gap = s.0 + s.2 - (p.0 + p.2);
+                        assert!((gap - OVERLAY_SIDE_MARGIN).abs() <= 2., "right gap {gap}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alert_card_grows_from_its_screen_edge_into_the_screen() {
+        let s = (0., 0., 1920., 1080.);
+        for scale in SCALES {
+            for pos in OverlayPosition::ALL {
+                let from = rest(pos, false, scale);
+                let start = on_screen(s, pos, from);
+                let mut prev = start;
+                for k in [0.2, 0.4, 0.6, 0.8, 1.] {
+                    let now = on_screen(s, pos, grow_to_card(from, k, scale));
+                    assert!(now.2 >= prev.2 - 1e-3, "width never shrinks");
+                    match pos {
+                        OverlayPosition::Left => {
+                            assert_eq!(now.0, start.0, "left edge stays put; grows right");
+                        }
+                        OverlayPosition::Right => {
+                            assert!((now.0 + now.2 - (start.0 + start.2)).abs() < 1e-3, "right edge stays put; grows left");
+                        }
+                        _ => {
+                            let (a, b) = (now.0 + now.2 / 2., start.0 + start.2 / 2.);
+                            assert!((a - b).abs() < 1e-3, "{pos:?} stays centered");
+                        }
+                    }
+                    // Always vertically centered on the same line as the resting pill.
+                    assert!((now.1 + now.3 / 2. - (start.1 + start.3 / 2.)).abs() < 1e-3);
+                    prev = now;
+                }
+                let card = on_screen(s, pos, grow_to_card(from, 1., scale));
+                assert!(
+                    (card.2 - CARD_W).abs() < 1. / scale && (card.3 - CARD_H).abs() < 1. / scale,
+                    "full card at {pos:?}, scale {scale}: {card:?}"
+                );
+                // The card never covers the screen edge it hangs from.
+                match pos {
+                    OverlayPosition::Left => assert!(card.0 > s.0 && card.0 + card.2 < s.0 + s.2 / 2.),
+                    OverlayPosition::Right => assert!(card.0 > s.0 + s.2 / 2. && card.0 + card.2 < s.0 + s.2),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_window_holds_the_tallest_capsule_with_shadow_room() {
+        for scale in SCALES {
+            for pos in [OverlayPosition::Left, OverlayPosition::Right] {
+                let tall = rest(pos, true, scale).1;
+                assert!(tall + 16. <= OVERLAY_VERT_HEIGHT, "locked capsule {tall} leaves shadow room");
+                assert!(CARD_H + 16. <= OVERLAY_VERT_HEIGHT);
+            }
+        }
+    }
+
+    #[test]
+    fn entrance_slide_stays_inside_the_window() {
+        for pos in OverlayPosition::ALL {
+            let win = window_size(pos);
+            let from = rest(pos, true, 1.);
+            let (ox, oy) = pill_origin(pos, win, from);
+            let (ax, ay) = away(pos);
+            assert_eq!(ax.abs() + ay.abs(), 1., "unit direction");
+            for slide in [RISE, RISE / 2.] {
+                let p = (ox + ax * slide, oy + ay * slide, from.0, from.1);
+                assert!(inside(p, (0., 0., win.0, win.1)), "{pos:?} slide clipped");
+            }
+        }
+        // Slides in from the screen edge it sits on.
+        assert_eq!(away(OverlayPosition::Bottom), (0., 1.));
+        assert_eq!(away(OverlayPosition::Top), (0., -1.));
+        assert_eq!(away(OverlayPosition::Left), (-1., 0.));
+        assert_eq!(away(OverlayPosition::Right), (1., 0.));
+    }
+
+    #[test]
+    fn no_model_hint_stays_a_wide_pill_at_every_position() {
+        for pos in OverlayPosition::ALL {
+            let (w, h) = rest_size(pos, true, 32., 0., 1.);
+            assert!(w > h * 4., "hint text needs a wide pill at {pos:?}");
+            let p = on_screen((0., 0., 1920., 1080.), pos, (w, h));
+            assert!(inside(p, (0., 0., 1920., 1080.)));
+        }
     }
 }
