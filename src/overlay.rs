@@ -32,9 +32,50 @@ pub(crate) struct OverlayState {
     pub locked: bool,
     /// Foreground window when recording started (paste target, 0 = unknown).
     pub target: isize,
+    /// Whisper runs in flight, each with the pill window it shows in. An id that
+    /// is no longer here was canceled: its result must never be typed or saved.
+    jobs: Tracker<WindowHandle<RecordingPill>>,
+}
+
+impl OverlayState {
+    pub(crate) fn idle() -> Self {
+        Self { handle: None, locked: false, target: 0, jobs: Tracker::new() }
+    }
 }
 
 impl Global for OverlayState {}
+
+/// Live items keyed by a unique, never reused id.
+struct Tracker<T> {
+    next: u64,
+    live: Vec<(u64, T)>,
+}
+
+impl<T> Tracker<T> {
+    const fn new() -> Self {
+        Self { next: 0, live: Vec::new() }
+    }
+
+    fn start(&mut self, item: T) -> u64 {
+        self.next += 1;
+        self.live.push((self.next, item));
+        self.next
+    }
+
+    /// The item, but only the first time and never after it was drained.
+    fn finish(&mut self, id: u64) -> Option<T> {
+        let i = self.live.iter().position(|(live, _)| *live == id)?;
+        Some(self.live.remove(i).1)
+    }
+
+    fn drain(&mut self) -> Vec<T> {
+        self.live.drain(..).map(|(_, item)| item).collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+}
 
 pub(crate) struct RecordingPill {
     shaped: bool,
@@ -584,6 +625,36 @@ pub(crate) fn hide_overlay(cx: &mut App) {
     force_hide_overlay(cx);
 }
 
+/// Recording or transcribing right now: the only time Esc means "cancel".
+pub(crate) fn cancellable(cx: &App) -> bool {
+    let s = cx.global::<OverlayState>();
+    s.handle.is_some() || !s.jobs.is_empty()
+}
+
+/// Esc: stop recording and/or abandon every transcription in flight. Nothing
+/// from them is typed or saved. Returns false when there was nothing to cancel.
+pub(crate) fn cancel_active(cx: &mut App) -> bool {
+    let (recording, jobs) = {
+        let s = cx.global_mut::<OverlayState>();
+        s.locked = false;
+        (s.handle.take(), s.jobs.drain())
+    };
+    let windows: Vec<_> = recording.into_iter().chain(jobs).collect();
+    if windows.is_empty() {
+        return false;
+    }
+    crate::crashlog::debug(&format!("pill: canceled ({} window(s))", windows.len()));
+    for handle in windows {
+        let _ = handle.update(cx, |pill, _, _| {
+            // Dropping the meter stops the mic and discards the audio.
+            pill.meter = None;
+            pill.transcribing = None;
+        });
+        close_pill(cx, handle);
+    }
+    true
+}
+
 pub(crate) fn overlay_visible_unlocked(cx: &App) -> bool {
     let s = cx.global::<OverlayState>();
     s.handle.is_some() && !s.locked
@@ -635,6 +706,7 @@ fn force_hide_overlay(cx: &mut App) {
         pill.transcribing = Some(Instant::now());
         cx.notify();
     });
+    let job = cx.global_mut::<OverlayState>().jobs.start(handle.clone());
     let settings = pipeline::Settings {
         style: p.style,
         shortcuts: crate::main_window::load_shortcuts(),
@@ -657,6 +729,11 @@ fn force_hide_overlay(cx: &mut App) {
             Err(_) => "transcribe: failed",
         });
         let _ = cx.update(|cx| {
+            // Esc canceled this job while whisper was still running.
+            if cx.global_mut::<OverlayState>().jobs.finish(job).is_none() {
+                crate::crashlog::debug("transcribe: canceled, result dropped");
+                return;
+            }
             close_pill(cx, handle);
             match result {
                 Ok(Some(out)) => {
@@ -845,7 +922,7 @@ fn overlay_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OVERLAY_HEIGHT, OVERLAY_WIDTH, LevelMeter, overlay_bounds_for};
+    use super::{OVERLAY_HEIGHT, OVERLAY_WIDTH, LevelMeter, Tracker, overlay_bounds_for};
     use crate::prefs::OverlayPosition;
     use gpui::{Bounds, point, px, size};
 
@@ -882,6 +959,21 @@ mod tests {
             last = m.update(-40., dt);
         }
         assert_eq!(last, 0., "steady fan noise must be absorbed into the floor");
+    }
+
+    #[test]
+    fn canceled_job_cannot_finish_later() {
+        let mut jobs = Tracker::new();
+        let a = jobs.start("a");
+        let b = jobs.start("b");
+        assert_eq!(jobs.drain(), vec!["a", "b"]);
+        assert!(jobs.is_empty());
+        assert_eq!(jobs.finish(a), None, "late result of a canceled job is dropped");
+        let c = jobs.start("c");
+        assert_ne!(c, a);
+        assert_ne!(c, b);
+        assert_eq!(jobs.finish(c), Some("c"));
+        assert_eq!(jobs.finish(c), None, "a job finishes once");
     }
 
     #[test]
