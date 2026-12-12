@@ -41,7 +41,8 @@ pub(crate) struct Updates {
 
 impl Global for Updates {}
 
-pub(crate) fn init(cx: &mut App) {
+/// `delay` postpones the launch check (login: the network may not be up yet).
+pub(crate) fn init(cx: &mut App, delay: Duration) {
     cx.set_global(Updates {
         status: Status::Idle,
         available: None,
@@ -58,7 +59,15 @@ pub(crate) fn init(cx: &mut App) {
         });
         return;
     }
-    check(cx);
+    if delay.is_zero() {
+        check(cx);
+        return;
+    }
+    cx.spawn(async move |cx| {
+        Timer::after(delay).await;
+        let _ = cx.update(|cx| check(cx));
+    })
+    .detach();
 }
 
 pub(crate) fn updates(cx: &App) -> &Updates {

@@ -261,6 +261,17 @@ impl MainWindow {
                     true,
                 ), setting_row(
                     t,
+                    "Start minimized to tray",
+                    "When Hush launches at login, stay in the tray instead of opening the window",
+                    switch(t, "sw-start-min", p.start_minimized, self.switch_nonce[4]).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.switch_nonce[4] += 1;
+                            update_prefs(cx, |p| p.start_minimized = !p.start_minimized);
+                        }),
+                    ),
+                    true,
+                ), setting_row(
+                    t,
                     "Minimize to tray",
                     "Closing or minimizing keeps Hush running in the tray",
                     switch(t, "sw-tray", p.minimize_to_tray, self.switch_nonce[3]).on_click(

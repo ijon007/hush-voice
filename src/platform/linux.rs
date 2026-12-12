@@ -422,10 +422,19 @@ pub(crate) fn set_autostart(on: bool) {
         let _ = std::fs::create_dir_all(dir);
     }
     let body = format!(
-        "[Desktop Entry]\nType=Application\nName=Hush\nComment=Local voice dictation\nExec=\"{}\"\nIcon=hush-voice\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=Hush\nComment=Local voice dictation\nExec=\"{}\" --autostart\nIcon=hush-voice\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         exe.display()
     );
     let _ = std::fs::write(path, body);
+}
+
+/// Add `--autostart` to an autostart entry written by an older Hush.
+pub(crate) fn refresh_autostart() {
+    let Some(path) = autostart_file() else { return };
+    let Ok(body) = std::fs::read_to_string(&path) else { return };
+    if let Some(upgraded) = crate::launch::desktop_with_flag(&body) {
+        let _ = std::fs::write(path, upgraded);
+    }
 }
 
 /// Open a folder / URL with the desktop's default handler.

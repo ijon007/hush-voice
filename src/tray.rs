@@ -13,6 +13,9 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 /// explicit show (tray click / "Open Hush") clears it.
 static HIDDEN_TO_TRAY: AtomicBool = AtomicBool::new(false);
 
+/// The main window was created hidden at launch and has never been presented.
+static NEVER_SHOWN: AtomicBool = AtomicBool::new(false);
+
 /// GPUI's window procedure, which our subclass forwards to.
 #[cfg(windows)]
 static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -67,6 +70,56 @@ pub(crate) fn register_main(_window: &Window) {}
 fn hwnd() -> Option<windows::Win32::Foundation::HWND> {
     let raw = MAIN_HWND.load(Ordering::Relaxed);
     (raw != 0).then(|| windows::Win32::Foundation::HWND(raw as *mut _))
+}
+
+/// The main window is being created hidden (login / --minimized launch).
+pub(crate) fn start_hidden() {
+    HIDDEN_TO_TRAY.store(true, Ordering::Relaxed);
+    NEVER_SHOWN.store(cfg!(windows), Ordering::Relaxed);
+}
+
+/// True once if the hidden-at-launch window has not been presented yet.
+pub(crate) fn take_never_shown() -> bool {
+    NEVER_SHOWN.swap(false, Ordering::Relaxed)
+}
+
+/// Allow the window to become visible again (see `main_wndproc`).
+pub(crate) fn clear_hidden() {
+    HIDDEN_TO_TRAY.store(false, Ordering::Relaxed);
+}
+
+/// Safety net after the first presentation: if the window still isn't visible,
+/// show it the plain way.
+pub(crate) fn ensure_visible() {
+    #[cfg(windows)]
+    if !HIDDEN_TO_TRAY.load(Ordering::Relaxed)
+        && let Some(h) = hwnd()
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+        };
+        unsafe {
+            if !IsWindowVisible(h).as_bool() {
+                let _ = ShowWindow(h, SW_SHOWNORMAL);
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+}
+
+/// Linux: X11 ignores `show: false`, so hide the window once it is mapped.
+#[cfg(target_os = "linux")]
+pub(crate) fn hide_main_soon(cx: &mut App) {
+    cx.spawn(async move |_| {
+        for _ in 0..40 {
+            Timer::after(Duration::from_millis(100)).await;
+            if crate::platform::linux::own_main_window() != 0 {
+                hide_main();
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Hide the main window (it stays alive; the tray brings it back).
@@ -197,6 +250,7 @@ pub(crate) fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
             Timer::after(Duration::from_millis(100)).await;
+            let mut want_show = crate::single_instance::take_show_request();
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -204,16 +258,19 @@ pub(crate) fn init(cx: &mut App) {
                     ..
                 } = event
                 {
-                    show_main();
+                    want_show = true;
                 }
             }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == open_id {
-                    show_main();
+                    want_show = true;
                 } else if event.id == quit_id {
                     let _ = cx.update(|cx| cx.quit());
                     return;
                 }
+            }
+            if want_show {
+                let _ = cx.update(|cx| crate::show_main_window(cx));
             }
         }
     })

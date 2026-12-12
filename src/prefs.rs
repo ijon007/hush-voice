@@ -57,6 +57,8 @@ pub(crate) struct Prefs {
     pub keep_history: KeepHistory,
     /// Close/minimize hides the window to the tray instead of quitting.
     pub minimize_to_tray: bool,
+    /// A login launch (`--autostart`) stays in the tray instead of opening the window.
+    pub start_minimized: bool,
     /// Hold to dictate, e.g. `Ctrl + Space`.
     pub hold_shortcut: String,
     /// Press to lock dictation on/off, e.g. `Ctrl + Win + Alt`.
@@ -77,6 +79,7 @@ impl Default for Prefs {
             paste: true,
             keep_history: KeepHistory::Forever,
             minimize_to_tray: true,
+            start_minimized: true,
             hold_shortcut: DEFAULT_HOLD.into(),
             toggle_shortcut: DEFAULT_TOGGLE.into(),
         }
@@ -121,11 +124,17 @@ fn default_model() -> &'static str {
 }
 
 fn load() -> Prefs {
-    let mut p = Prefs::default();
     let raw = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    parse(&raw, default_model)
+}
+
+/// Parse a settings file. `first_run_model` is only called when no model was
+/// ever saved (it probes the GPU).
+fn parse(raw: &str, first_run_model: impl FnOnce() -> &'static str) -> Prefs {
+    let mut p = Prefs::default();
     // Only probe the GPU when no model was ever saved (first run).
     if !raw.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "model" && !v.trim().is_empty())) {
-        p.model = default_model().into();
+        p.model = first_run_model().into();
     }
     for line in raw.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
@@ -142,6 +151,7 @@ fn load() -> Prefs {
             "language" if !value.is_empty() => p.language = value.to_string(),
             "paste" => p.paste = value != "false",
             "minimize_to_tray" => p.minimize_to_tray = value != "false",
+            "start_minimized" => p.start_minimized = value != "false",
             "keep_history" => {
                 p.keep_history = match value {
                     "30" => KeepHistory::Days30,
@@ -185,8 +195,12 @@ fn save(p: &Prefs) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let body = format!(
-        "sound_cues={}\noverlay_position={}\nmic={}\nmodel={}\nstyle={}\ncustom_model={}\nlanguage={}\npaste={}\nkeep_history={}\nminimize_to_tray={}\nhold_shortcut={}\ntoggle_shortcut={}\n",
+    let _ = std::fs::write(path, serialize(p));
+}
+
+fn serialize(p: &Prefs) -> String {
+    format!(
+        "sound_cues={}\noverlay_position={}\nmic={}\nmodel={}\nstyle={}\ncustom_model={}\nlanguage={}\npaste={}\nkeep_history={}\nminimize_to_tray={}\nstart_minimized={}\nhold_shortcut={}\ntoggle_shortcut={}\n",
         p.sound_cues,
         match p.overlay_position {
             OverlayPosition::Bottom => "bottom",
@@ -208,13 +222,14 @@ fn save(p: &Prefs) {
             KeepHistory::Days7 => "7",
         },
         p.minimize_to_tray,
+        p.start_minimized,
         p.hold_shortcut,
         p.toggle_shortcut,
-    );
-    let _ = std::fs::write(path, body);
+    )
 }
 
-/// Launch at login, stored where Windows reads it: the per-user Run key.
+/// Launch at login, stored where Windows reads it: the per-user Run key. The
+/// command carries `--autostart` so a login launch can stay in the tray.
 pub(crate) mod autostart {
     #[cfg(windows)]
     const RUN_KEY: windows::core::PCWSTR =
@@ -229,30 +244,77 @@ pub(crate) mod autostart {
             .is_ok()
     }
 
+    /// The registered startup command, if any.
+    #[cfg(windows)]
+    fn read_command() -> Option<String> {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+        unsafe {
+            let mut bytes = 0u32;
+            if !RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE, RRF_RT_REG_SZ, None, None, Some(&mut bytes))
+                .is_ok()
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
+            let mut size = (buf.len() * 2) as u32;
+            if !RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                VALUE,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut _),
+                Some(&mut size),
+            )
+            .is_ok()
+            {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string())
+        }
+    }
+
+    #[cfg(windows)]
+    fn write_command(command: &str) {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+        let cmd: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                VALUE,
+                REG_SZ.0,
+                Some(cmd.as_ptr() as *const _),
+                (cmd.len() * 2) as u32,
+            );
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn set(on: bool) {
-        use windows::Win32::System::Registry::{
-            HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
-        };
-        unsafe {
-            if on {
-                let Ok(exe) = std::env::current_exe() else { return };
-                let cmd: Vec<u16> = format!("\"{}\"", exe.display())
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let _ = RegSetKeyValueW(
-                    HKEY_CURRENT_USER,
-                    RUN_KEY,
-                    VALUE,
-                    REG_SZ.0,
-                    Some(cmd.as_ptr() as *const _),
-                    (cmd.len() * 2) as u32,
-                );
-            } else {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            write_command(&crate::launch::autostart_command(&exe.display().to_string()));
+        } else {
+            use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
+            unsafe {
                 let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE);
             }
         }
+    }
+
+    /// If "launch at login" is on but registered by a Hush that predates
+    /// `--autostart`, add the flag to the existing command (same exe path), so
+    /// nobody has to toggle the setting off and on.
+    pub(crate) fn refresh_command() {
+        #[cfg(windows)]
+        if let Some(current) = read_command()
+            && let Some(upgraded) = crate::launch::with_autostart_flag(&current)
+        {
+            write_command(&upgraded);
+        }
+        #[cfg(target_os = "linux")]
+        crate::platform::linux::refresh_autostart();
     }
 
     /// Linux: ~/.config/autostart/hush-voice.desktop (XDG autostart).
@@ -273,4 +335,44 @@ pub(crate) mod autostart {
 
     #[cfg(not(any(windows, target_os = "linux")))]
     pub(crate) fn set(_on: bool) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_minimized_defaults_on() {
+        assert!(Prefs::default().start_minimized);
+    }
+
+    #[test]
+    fn old_settings_file_without_the_key_defaults_on() {
+        let p = parse("sound_cues=true\nmodel=balanced\nminimize_to_tray=false\n", || "balanced");
+        assert!(p.start_minimized);
+        assert!(!p.minimize_to_tray);
+    }
+
+    #[test]
+    fn start_minimized_parses_true_and_false() {
+        assert!(!parse("start_minimized=false\nmodel=fast\n", || "balanced").start_minimized);
+        assert!(parse("start_minimized=true\nmodel=fast\n", || "balanced").start_minimized);
+    }
+
+    #[test]
+    fn start_minimized_round_trips_through_the_settings_file() {
+        let mut p = Prefs::default();
+        p.start_minimized = false;
+        let text = serialize(&p);
+        assert!(text.contains("start_minimized=false\n"));
+        assert!(!parse(&text, || "balanced").start_minimized);
+        p.start_minimized = true;
+        assert!(parse(&serialize(&p), || "balanced").start_minimized);
+    }
+
+    #[test]
+    fn first_run_model_only_probed_when_none_saved() {
+        assert_eq!(parse("", || "best").model, "best");
+        assert_eq!(parse("model=fast\n", || panic!("must not probe the GPU")).model, "fast");
+    }
 }

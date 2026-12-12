@@ -67,8 +67,8 @@ pub(crate) struct MainWindow {
     settings_tab: SettingsTab,
     /// Bumped on tab switch so the body cross-fades.
     tab_nonce: usize,
-    /// Per-switch animation keys: [launch at login, sound cues].
-    switch_nonce: [usize; 4],
+    /// Per-switch animation keys: [launch at login, sound cues, paste, minimize to tray, start minimized].
+    switch_nonce: [usize; 5],
     /// Model downloads in flight, by model id.
     downloads: std::collections::HashMap<&'static str, std::sync::Arc<crate::engine::Download>>,
     /// "Clear history" is waiting for a second click.
@@ -142,7 +142,7 @@ impl MainWindow {
             dict_word_focus: cx.focus_handle(),
             settings_tab: SettingsTab::General,
             tab_nonce: 0,
-            switch_nonce: [0; 4],
+            switch_nonce: [0; 5],
             downloads: Default::default(),
             clear_confirm: false,
             launch_at_login: crate::prefs::autostart::enabled(),
