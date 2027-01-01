@@ -20,6 +20,10 @@ ureq = "2"
 # One ggml engine for every speech model (Whisper, Parakeet, Cohere, Qwen3-ASR...).
 # Default features off: the default is Metal (Apple only).
 transcribe-cpp = { version = "0.6", default-features = false }
+# Telegram's TinyASR: tiny int4 Zipformer recognizer, pure Rust, CPU only (Apache-2.0).
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "82df8aaa266baacd80f54f80459028dd24e55b31" }
+# Unpacks TinyASR's gzipped model files while they download.
+flate2 = "1"
 global-hotkey = "0.8.0"
 gpui = "0.2.2"
 raw-window-handle = "0.6"
