@@ -1,7 +1,8 @@
 //! Speech-to-text: the model catalog (download, storage) and inference.
 //! Inference runs on transcribe.cpp, one ggml engine that reads the model
 //! family from the file (Whisper, Parakeet, Cohere Transcribe, Qwen3-ASR...),
-//! so a new model is just a catalog entry.
+//! so a new model is just a catalog entry. TinyASR (Telegram's tiny int4
+//! Zipformer, CPU only) runs on its own Rust library instead: see `tiny`.
 //! Everything here is blocking; callers run it off the UI thread.
 
 use std::io::{Read, Write};
@@ -39,19 +40,30 @@ impl Tier {
     }
 }
 
+/// Which inference engine runs a catalog model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Engine {
+    /// transcribe.cpp (ggml): one GGUF file, GPU or CPU.
+    Ggml,
+    /// tinyasr: an unpacked `.tzf` recognizer plus Silero VAD, CPU only.
+    TinyAsr,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ModelInfo {
     pub id: &'static str,
+    pub engine: Engine,
     pub name: &'static str,
     pub tier: Tier,
     /// Short speed / accuracy note shown next to the tier.
     pub badge: &'static str,
     /// Language summary shown in Settings.
     pub languages: &'static str,
-    /// Hugging Face repo and file (GGUF) the model downloads from.
+    /// Hugging Face repo and file (GGUF) the model downloads from. For
+    /// TinyASR, `file` is the unpacked recognizer (downloaded as `<file>.gz`).
     pub repo: &'static str,
     pub file: &'static str,
-    /// Exact file size in bytes.
+    /// Exact download size in bytes (TinyASR: both gzipped files).
     pub bytes: u64,
     /// Codes from `LANG_CHOICES` this model can be told to expect.
     pub langs: &'static [&'static str],
@@ -66,7 +78,10 @@ impl ModelInfo {
     }
 
     pub(crate) fn url(&self) -> String {
-        format!("https://huggingface.co/handy-computer/{}/resolve/main/{}", self.repo, self.file)
+        match self.engine {
+            Engine::Ggml => format!("https://huggingface.co/handy-computer/{}/resolve/main/{}", self.repo, self.file),
+            Engine::TinyAsr => format!("https://huggingface.co/{}/resolve/main/models/{}.gz", self.repo, self.file),
+        }
     }
 
     /// "Very light · Fastest · 14 languages"
@@ -86,14 +101,36 @@ pub(crate) const LANG_CHOICES: [(&str, &str); 6] = [
 ];
 
 const EU: &[&str] = &["auto", "en", "es", "fr", "de"];
+const EN: &[&str] = &["auto", "en"];
 const ALL: &[&str] = &["auto", "en", "sq", "es", "fr", "de"];
 
-/// Five strong models, lightest first. All Q8_0 (near-lossless) GGUFs from
-/// handy-computer, the transcribe.cpp maintainers, WER-verified against the
-/// reference implementations.
-pub(crate) const MODELS: [ModelInfo; 5] = [
+/// TinyASR's English pack (English, Russian, Ukrainian; Hush asks for English).
+const TINYASR_REPO: &str = "TelegramMessenger/TinyASR";
+/// Silero VAD, downloaded next to the TinyASR pack (`<file>.gz` too).
+pub(crate) const TINYASR_VAD: &str = "silero_vad.onnx";
+const TINYASR_VAD_BYTES: u64 = 1_936_861;
+const TINYASR_PACK_BYTES: u64 = 33_400_935;
+
+/// Six models, lightest first: TinyASR (a ~34 MB CPU-only extra), then five
+/// strong Q8_0 (near-lossless) GGUFs from handy-computer, the transcribe.cpp
+/// maintainers, WER-verified against the reference implementations.
+pub(crate) const MODELS: [ModelInfo; 6] = [
+    ModelInfo {
+        id: "tinyasr",
+        engine: Engine::TinyAsr,
+        name: "TinyASR",
+        tier: Tier::VeryLight,
+        badge: "Tiny download, CPU only",
+        languages: "English",
+        repo: TINYASR_REPO,
+        file: "en-ru-uk.tzf",
+        bytes: TINYASR_PACK_BYTES + TINYASR_VAD_BYTES,
+        langs: EN,
+        legacy_file: None,
+    },
     ModelInfo {
         id: "cohere-nano",
+        engine: Engine::Ggml,
         name: "Cohere Transcribe 2 Nano",
         tier: Tier::VeryLight,
         badge: "Fastest",
@@ -106,6 +143,7 @@ pub(crate) const MODELS: [ModelInfo; 5] = [
     },
     ModelInfo {
         id: "parakeet-ultra",
+        engine: Engine::Ggml,
         name: "Parakeet Ultra",
         tier: Tier::Light,
         badge: "Fast and accurate",
@@ -118,6 +156,7 @@ pub(crate) const MODELS: [ModelInfo; 5] = [
     },
     ModelInfo {
         id: "whisper-turbo",
+        engine: Engine::Ggml,
         name: "Whisper Large v3 Turbo",
         tier: Tier::Balanced,
         badge: "Every language",
@@ -130,6 +169,7 @@ pub(crate) const MODELS: [ModelInfo; 5] = [
     },
     ModelInfo {
         id: "qwen3-asr",
+        engine: Engine::Ggml,
         name: "Qwen3-ASR 1.7B",
         tier: Tier::Heavy,
         badge: "Accurate",
@@ -142,6 +182,7 @@ pub(crate) const MODELS: [ModelInfo; 5] = [
     },
     ModelInfo {
         id: "cohere-2",
+        engine: Engine::Ggml,
         name: "Cohere Transcribe 2",
         tier: Tier::Heaviest,
         badge: "Most accurate",
@@ -201,7 +242,12 @@ pub(crate) fn model_path(m: &ModelInfo) -> Option<PathBuf> {
 }
 
 /// The file a catalog model runs from: the GGUF, else its legacy file.
+/// TinyASR needs its recognizer and the VAD both on disk.
 fn installed_path(m: &ModelInfo) -> Option<PathBuf> {
+    if m.engine == Engine::TinyAsr {
+        let tzf = model_path(m)?;
+        return (tzf.is_file() && models_dir()?.join(TINYASR_VAD).is_file()).then_some(tzf);
+    }
     let gguf = model_path(m)?;
     if gguf.is_file() {
         return Some(gguf);
@@ -229,8 +275,14 @@ pub(crate) fn resolve(id: &str, custom: Option<&str>) -> Option<PathBuf> {
 }
 
 /// `.en` whisper files only speak English, so the language choice is moot.
+/// Hush runs TinyASR in English only, so it counts too.
 pub(crate) fn is_english_only(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".en"))
+    is_tinyasr(path) || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".en"))
+}
+
+/// A TinyASR recognizer (`.tzf`) rather than a ggml file.
+pub(crate) fn is_tinyasr(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("tzf"))
 }
 
 // ---------------------------------------------------------------- download
@@ -285,6 +337,12 @@ pub(crate) fn start_download(m: ModelInfo) -> Arc<Download> {
 fn download_blocking(m: &ModelInfo, dl: &Download) -> Result<(), String> {
     let dir = models_dir().ok_or("no app data dir")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if m.engine == Engine::TinyAsr {
+        // VAD first (small), then the pack; each is unpacked while it streams.
+        let vad_url = format!("https://huggingface.co/{}/resolve/main/models/{TINYASR_VAD}.gz", m.repo);
+        fetch_gz_into(&vad_url, &dir, TINYASR_VAD, dl)?;
+        return fetch_gz_into(&m.url(), &dir, m.file, dl);
+    }
     let part = dir.join(format!("{}.part", m.file));
     let result = fetch_to(&m.url(), &part, dl);
     if result.is_err() {
@@ -324,11 +382,59 @@ fn fetch_to(url: &str, part: &Path, dl: &Download) -> Result<(), String> {
     Ok(())
 }
 
+/// Download a gzipped file and unpack it to `dir/name` (via `name.part`).
+/// Progress counts the compressed bytes against the model's total.
+fn fetch_gz_into(url: &str, dir: &Path, name: &str, dl: &Download) -> Result<(), String> {
+    let part = dir.join(format!("{name}.part"));
+    let result = fetch_gz_to(url, &part, dl);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result?;
+    std::fs::rename(&part, dir.join(name)).map_err(|e| e.to_string())
+}
+
+fn fetch_gz_to(url: &str, part: &Path, dl: &Download) -> Result<(), String> {
+    struct Counting<'a, R> {
+        inner: R,
+        dl: &'a Download,
+        got: u64,
+    }
+    impl<R: Read> Read for Counting<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.dl.cancel.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            let n = self.inner.read(buf)?;
+            self.got += n as u64;
+            self.dl.downloaded.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    let resp = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let expected = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
+    let mut src = Counting { inner: resp.into_reader(), dl, got: 0 };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(part).map_err(|e| e.to_string())?);
+    // The gzip trailer's CRC and length are checked at the end of the stream.
+    let mut gz = flate2::read::GzDecoder::new(&mut src);
+    std::io::copy(&mut gz, &mut out).map_err(|e| e.to_string())?;
+    drop(gz);
+    out.flush().map_err(|e| e.to_string())?;
+    if expected.is_some_and(|len| len != src.got) {
+        return Err(format!("incomplete download ({} bytes)", src.got));
+    }
+    Ok(())
+}
+
 /// Delete a catalog model (and the older whisper.cpp file it may run from).
 pub(crate) fn delete_model(m: &ModelInfo) {
     let mut paths: Vec<PathBuf> = model_path(m).into_iter().collect();
     if let (Some(dir), Some(old)) = (models_dir(), m.legacy_file) {
         paths.push(dir.join(old));
+    }
+    // The VAD only serves TinyASR, so it goes with it.
+    if let (Some(dir), Engine::TinyAsr) = (models_dir(), m.engine) {
+        paths.push(dir.join(TINYASR_VAD));
     }
     for path in paths {
         unload_if(&path);
@@ -437,21 +543,34 @@ fn ensure_loaded(slot: &mut Option<Loaded>, path: &Path) -> Result<bool, String>
     if slot.as_ref().is_some_and(|l| l.path == path) {
         return Ok(false);
     }
-    // Free the old model before loading the next one.
+    // Free the old model (ggml or TinyASR) before loading the next one.
     *slot = None;
+    tiny::unload();
     *slot = Some(load(path)?);
     Ok(true)
 }
 
 fn unload_if(path: &Path) {
+    tiny::unload_if(path);
     let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|l| l.path == path) {
         *slot = None;
     }
 }
 
+/// Free the warm ggml model (TinyASR is about to load).
+fn unload_ggml() {
+    *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Load the model ahead of the first dictation (no-op if already warm).
 pub(crate) fn preload(path: &Path) {
+    if is_tinyasr(path) {
+        if let Err(e) = tiny::preload(path) {
+            eprintln!("hush: preload failed: {e}");
+        }
+        return;
+    }
     let fresh = {
         let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
         match ensure_loaded(&mut slot, path) {
@@ -517,6 +636,9 @@ pub(crate) fn transcribe(
     prompt: &str,
     words: &[String],
 ) -> Result<Transcript, String> {
+    if is_tinyasr(path) {
+        return tiny::transcribe(path, samples, words);
+    }
     let t0 = Instant::now();
     let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     ensure_loaded(&mut slot, path)?;
@@ -537,15 +659,99 @@ pub(crate) fn transcribe(
     Ok(Transcript { text: text.trim().to_string(), load_ms, infer_ms: t1.elapsed().as_millis(), gpu: l.gpu })
 }
 
+/// TinyASR: Telegram's on-device recognizer (int4 Zipformer, ~120 MB RAM,
+/// CPU only). Kept warm like the ggml model, and only one of the two at a time.
+mod tiny {
+    use super::*;
+
+    struct Warm {
+        path: PathBuf,
+        models: tinyasr::Models,
+    }
+
+    static WARM: Mutex<Option<Warm>> = Mutex::new(None);
+
+    fn lock() -> std::sync::MutexGuard<'static, Option<Warm>> {
+        WARM.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn unload() {
+        *lock() = None;
+    }
+
+    pub(super) fn unload_if(path: &Path) {
+        let mut slot = lock();
+        if slot.as_ref().is_some_and(|w| w.path == path) {
+            *slot = None;
+        }
+    }
+
+    fn ensure(slot: &mut Option<Warm>, path: &Path) -> Result<(), String> {
+        if slot.as_ref().is_some_and(|w| w.path == path) {
+            return Ok(());
+        }
+        *slot = None;
+        unload_ggml();
+        let vad = path.with_file_name(TINYASR_VAD);
+        let mut models = tinyasr::Models::load_file(path, &vad).map_err(|e| format!("load TinyASR: {e}"))?;
+        models.set_threads(threads().max(1) as usize);
+        eprintln!("hush: loaded TinyASR ({}) on CPU", models.langs().join(", "));
+        *slot = Some(Warm { path: path.to_path_buf(), models });
+        Ok(())
+    }
+
+    pub(super) fn preload(path: &Path) -> Result<(), String> {
+        ensure(&mut lock(), path)
+    }
+
+    /// Dictionary terms as TinyASR hotwords (context biasing during beam search).
+    fn hotwords(words: &[String]) -> Vec<&str> {
+        words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).take(64).collect()
+    }
+
+    /// Join recognized words: a space between them unless a word joins on.
+    pub(super) fn join_words(words: &[tinyasr::Word]) -> String {
+        let mut text = String::new();
+        for w in words {
+            if !text.is_empty() && !w.join {
+                text.push(' ');
+            }
+            text.push_str(w.text.trim());
+        }
+        text
+    }
+
+    pub(super) fn transcribe(path: &Path, samples: &[f32], words: &[String]) -> Result<Transcript, String> {
+        let t0 = Instant::now();
+        let mut slot = lock();
+        ensure(&mut slot, path)?;
+        let load_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        let warm = slot.as_ref().ok_or("model not loaded")?;
+        let mut run = tinyasr::Transcription::new(&warm.models, "en", tinyasr::DEFAULT_BEAM)?;
+        let hot = hotwords(words);
+        if !hot.is_empty() {
+            run.set_context_phrases(&hot, tinyasr::DEFAULT_CONTEXT_SCORE);
+        }
+        run.push(samples);
+        run.finish();
+        let all: Vec<tinyasr::Word> = run.by_ref().flatten().collect();
+        Ok(Transcript { text: join_words(&all), load_ms, infer_ms: t1.elapsed().as_millis(), gpu: false })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_five_models_lightest_first() {
-        assert_eq!(MODELS.len(), 5);
+    fn catalog_has_six_models_lightest_first() {
+        assert_eq!(MODELS.len(), 6);
         let tiers: Vec<_> = MODELS.iter().map(|m| m.tier).collect();
-        assert_eq!(tiers, [Tier::VeryLight, Tier::Light, Tier::Balanced, Tier::Heavy, Tier::Heaviest]);
+        assert_eq!(
+            tiers,
+            [Tier::VeryLight, Tier::VeryLight, Tier::Light, Tier::Balanced, Tier::Heavy, Tier::Heaviest]
+        );
         for pair in MODELS.windows(2) {
             assert!(pair[0].bytes < pair[1].bytes, "{} should be smaller than {}", pair[0].id, pair[1].id);
         }
@@ -559,9 +765,9 @@ mod tests {
         ids.dedup();
         files.sort();
         files.dedup();
-        assert_eq!(ids.len(), 5);
-        assert_eq!(files.len(), 5);
-        for m in MODELS {
+        assert_eq!(ids.len(), 6);
+        assert_eq!(files.len(), 6);
+        for m in MODELS.iter().filter(|m| m.engine == Engine::Ggml) {
             assert!(m.file.ends_with("-Q8_0.gguf"), "{}", m.file);
             assert!(m.repo.ends_with("-gguf"), "{}", m.repo);
             assert_ne!(m.id, CUSTOM_ID);
@@ -604,6 +810,29 @@ mod tests {
         for m in MODELS {
             assert_eq!(legacy_model(m.id), Legacy::Unknown, "catalog ids are not legacy");
         }
+    }
+
+    #[test]
+    fn tinyasr_is_an_english_cpu_extra_not_a_default() {
+        let m = model_info("tinyasr").unwrap();
+        assert_eq!(m.engine, Engine::TinyAsr);
+        assert_eq!(m.langs, ["auto", "en"]);
+        assert_eq!(m.size_mb(), 33);
+        assert_eq!(m.url(), "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz");
+        assert!(is_tinyasr(Path::new("C:/models/en-ru-uk.tzf")));
+        assert!(is_english_only(Path::new("C:/models/en-ru-uk.tzf")));
+        assert!(!is_tinyasr(Path::new("C:/models/whisper-large-v3-turbo-Q8_0.gguf")));
+        assert_ne!(DEFAULT_GPU, m.id);
+        assert_ne!(DEFAULT_CPU, m.id);
+        assert_eq!(MODELS.iter().filter(|m| m.engine == Engine::TinyAsr).count(), 1);
+    }
+
+    #[test]
+    fn tinyasr_words_join_with_spaces_unless_marked() {
+        let w = |text: &str, join| tinyasr::Word { text: text.into(), start: 0., end: 0., join };
+        assert_eq!(tiny::join_words(&[w("Hello", false), w("world.", false)]), "Hello world.");
+        assert_eq!(tiny::join_words(&[w("a", false), w("b", true)]), "ab");
+        assert_eq!(tiny::join_words(&[]), "");
     }
 
     #[test]

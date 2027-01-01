@@ -2927,6 +2927,7 @@ version = "0.2.0"
 dependencies = [
  "cpal",
  "dirs 6.0.0",
+ "flate2",
  "global-hotkey",
  "gpui",
  "gtk",
@@ -2935,6 +2936,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "tinyasr",
  "transcribe-cpp",
  "tray-icon",
  "ureq",
@@ -6209,6 +6211,11 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "git+https://github.com/dkaraush/tinyasr?rev=82df8aaa266baacd80f54f80459028dd24e55b31#82df8aaa266baacd80f54f80459028dd24e55b31"
 
 [[package]]
 name = "tinystr"
